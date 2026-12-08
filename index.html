@@ -3,29 +3,281 @@
 <head>
 	<meta charset="UTF-8">
 	<meta name="viewport" content="width=device-width, initial-scale=1.0">
-	<title>ArkNights EndField Auto Drawing</title>
+	<title>エンドフィールド ライン自動設計</title>
 	<style>
+		/* 配色はページ側で完結させる。OS/端末のダークモード設定で
+		   フォーム部品だけ暗くなり、文字色と潰れることがないようにする */
+		:root {
+			color-scheme: light;
+		}
+
 		body {
 			font-family: sans-serif;
 			margin: 0;
-			padding: 20px;
+			padding: 8px;
+			font-size: 14px;
+			color: #222;
+			background-color: #fff;
+		}
+
+		/* フォーム部品は背景色と文字色を必ずセットで明示する */
+		button,
+		select,
+		input,
+		textarea {
+			color: #222;
+			background-color: #fff;
+		}
+
+		button {
+			border: 1px solid #888;
+			border-radius: 4px;
+		}
+
+		select,
+		input,
+		textarea {
+			border: 1px solid #888;
+			border-radius: 4px;
+		}
+
+		h1 {
+			font-size: 17px;
+			margin: 4px 0 8px;
+		}
+
+		h2 {
+			font-size: 14px;
+			margin: 10px 0 4px;
+		}
+
+		.controls {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 6px;
+			align-items: center;
+			margin-bottom: 8px;
+		}
+
+		.controls select,
+		.controls input {
+			font-size: 14px;
+			padding: 6px;
+			max-width: 55vw;
+		}
+
+		.controls input {
+			width: 80px;
+		}
+
+		button {
+			font-size: 14px;
+			padding: 6px 12px;
+		}
+
+		.mode-tabs {
+			display: flex;
+			gap: 6px;
+			margin-bottom: 8px;
+		}
+
+		.mode-tabs button {
+			flex: 1;
+			padding: 8px;
+		}
+
+		.mode-tabs button.active {
+			background: #2563eb;
+			color: #fff;
+			border-color: #2563eb;
 		}
 
 		#canvasContainer {
 			border: 1px solid #aaa;
+			background-color: #fff;
 			overflow: auto;
-			width: 1000px;
-			height: 800px;
+			max-width: 100%;
+			max-height: 60vh;
 		}
 
 		canvas {
 			background-color: #f9f9f9;
+			touch-action: manipulation;
+		}
+
+		table.stats,
+		table.machines {
+			border-collapse: collapse;
+			margin: 6px 0;
+			background-color: #fff;
+			color: #222;
+		}
+
+		table.stats th,
+		table.stats td,
+		table.machines td {
+			border: 1px solid #ccc;
+			padding: 3px 8px;
+			text-align: left;
+		}
+
+		table.stats th {
+			background: #f0f0f0;
+			font-weight: normal;
+			color: #555;
+		}
+
+		.ok {
+			color: #157347;
+		}
+
+		.warn {
+			color: #b45309;
+		}
+
+		.violations {
+			color: #b91c1c;
+		}
+
+		ul {
+			margin: 4px 0;
+			padding-left: 20px;
+		}
+
+		/* ---- 手動編集 ---- */
+		.palette-group {
+			margin-bottom: 6px;
+		}
+
+		.palette-group .group-name {
+			font-size: 12px;
+			color: #555;
+			margin: 4px 0 2px;
+		}
+
+		.palette-buttons {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 4px;
+		}
+
+		.palette-buttons button {
+			font-size: 13px;
+			padding: 6px 8px;
+		}
+
+		.palette-buttons button.armed {
+			background: #2563eb;
+			color: #fff;
+			border-color: #2563eb;
+		}
+
+		.edit-actions {
+			display: flex;
+			flex-wrap: wrap;
+			gap: 4px;
+			margin: 6px 0;
+		}
+
+		.edit-actions button {
+			font-size: 13px;
+			padding: 6px 8px;
+		}
+
+		#manualMessage {
+			min-height: 1.2em;
+			color: #b91c1c;
+			margin: 4px 0;
+		}
+
+		#selectedInfo {
+			margin: 4px 0;
+			color: #333;
+		}
+
+		#issueList {
+			margin: 4px 0;
+			padding-left: 20px;
+		}
+
+		#issueList li.error {
+			color: #b91c1c;
+		}
+
+		#issueList li.warning {
+			color: #b45309;
+		}
+
+		#ioText {
+			width: 100%;
+			box-sizing: border-box;
+			font-size: 12px;
+			font-family: monospace;
+			color: #222;
+			background-color: #fff;
+		}
+
+		.grid-size input {
+			width: 56px;
+			font-size: 14px;
+			padding: 4px;
 		}
 	</style>
 	<script src="./dist/index.js" type="module"></script>
 </head>
 <body>
-	<h1>EndField 工業ライン自動化ツール</h1>
+	<h1>エンドフィールド ライン設計</h1>
+	<div class="mode-tabs">
+		<button id="tabAuto" type="button" class="active">自動設計</button>
+		<button id="tabManual" type="button">手動編集</button>
+	</div>
+
+	<div id="autoPanel">
+		<div class="controls">
+			<label>目標 <select id="targetItem"></select></label>
+			<label><input id="rateInput" type="number" value="6" min="1" step="1"> 個/分</label>
+			<button id="designButton" type="button">設計する</button>
+			<button id="toManualButton" type="button">この設計を手動で編集</button>
+		</div>
+		<div id="summary"></div>
+	</div>
+
+	<div id="manualPanel" hidden>
+		<div id="palette"></div>
+		<p id="armedInfo"></p>
+		<div class="edit-actions">
+			<button id="rotateArmedButton" type="button">回転（配置予定）</button>
+			<button id="patternArmedButton" type="button">パターン切替（配置予定）</button>
+			<button id="disarmButton" type="button">配置をやめる</button>
+		</div>
+		<p id="selectedInfo">施設をタップすると選択できます。選択中に空きマスをタップすると移動します。</p>
+		<div class="edit-actions">
+			<button id="rotateSelectedButton" type="button">回転（選択中）</button>
+			<button id="patternSelectedButton" type="button">パターン切替（選択中）</button>
+			<button id="deleteSelectedButton" type="button">削除（選択中）</button>
+			<button id="deselectButton" type="button">選択解除</button>
+		</div>
+		<div class="controls grid-size">
+			<label>幅 <input id="gridWInput" type="number" value="40" min="1" max="200"></label>
+			<label>高さ <input id="gridHInput" type="number" value="40" min="1" max="200"></label>
+			<button id="gridApplyButton" type="button">グリッド変更</button>
+			<button id="clearAllButton" type="button">全消去</button>
+		</div>
+		<p id="manualMessage"></p>
+		<h2>整合性チェック</h2>
+		<p id="checkSummary"></p>
+		<ul id="issueList"></ul>
+		<h2>Export / Import</h2>
+		<div class="edit-actions">
+			<button id="exportButton" type="button">Export（JSON生成）</button>
+			<button id="copyButton" type="button">コピー</button>
+			<button id="downloadButton" type="button">ダウンロード</button>
+			<button id="importButton" type="button">Import（復元）</button>
+		</div>
+		<textarea id="ioText" rows="8" placeholder="ここに配置JSONが表示されます。Importする場合はJSONを貼り付けてください。"></textarea>
+		<p id="layoutSummary"></p>
+	</div>
+
 	<div id="canvasContainer">
 		<canvas id="mapCanvas"></canvas>
 	</div>

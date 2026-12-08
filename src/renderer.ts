@@ -2,20 +2,32 @@ import { type Conveyor, type Direction, type PlacedFacility, type PowerLine } fr
 import { type FactoryMap, type GlobalPort } from "./factory";
 import { getRotatedDimensions, rotateDirection } from "./utils";
 
+/** 1マスの描画サイズ (px) */
+export const CELL_SIZE = 20;
+
 export class MapRenderer {
 	private canvas: HTMLCanvasElement;
 	private ctx: CanvasRenderingContext2D;
 	private width: number;
 	private height: number;
-	private cellSize: number = 20;
+	private cellSize: number = CELL_SIZE;
 
 	constructor(canvasId: string, width: number, height: number) {
 		this.canvas = document.getElementById(canvasId) as HTMLCanvasElement;
 		this.ctx = this.canvas.getContext("2d")!;
 		this.width = width;
 		this.height = height;
-		this.canvas.width = width * this.cellSize;
-		this.canvas.height = height * this.cellSize;
+		// 高DPI端末での引き伸ばしによる滲みを防ぐ: 実ピクセルを devicePixelRatio 倍確保し、
+		// 表示サイズ (CSS px) は従来通りに固定した上で、描画座標系を DPR 倍にスケールする。
+		// 以降の描画コードは全て CSS px 基準の座標 (cellSize 単位) でよい。
+		const dpr = (typeof window !== "undefined" && window.devicePixelRatio) || 1;
+		this.canvas.width = Math.round(width * this.cellSize * dpr);
+		this.canvas.height = Math.round(height * this.cellSize * dpr);
+		if (this.canvas.style) {
+			this.canvas.style.width = `${width * this.cellSize}px`;
+			this.canvas.style.height = `${height * this.cellSize}px`;
+		}
+		this.ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 	}
 
 	drawGrid() {

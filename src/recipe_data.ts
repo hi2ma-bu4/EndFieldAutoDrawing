@@ -165,4 +165,73 @@ export const RECIPES = [
 		producedCount: 1,
 		processingTime: 10,
 	},
+
+	{
+		machineId: "Seed-Picking Unit",
+		ingredients: [{ count: 1, itemId: "Sandleaf" }],
+		producedItemId: "Sandleaf Seed",
+		producedCount: 2,
+		processingTime: 2,
+	},
+	{
+		machineId: "Planting Unit",
+		ingredients: [{ count: 1, itemId: "Sandleaf Seed" }],
+		producedItemId: "Sandleaf",
+		producedCount: 1,
+		processingTime: 2,
+	},
+	{
+		machineId: "Shredding Unit",
+		ingredients: [{ count: 1, itemId: "Sandleaf" }],
+		producedItemId: "Sandleaf Powder",
+		producedCount: 3,
+		processingTime: 2,
+	},
+
+	{
+		machineId: "Grinding Unit",
+		ingredients: [
+			{ count: 2, itemId: "Originium Powder" },
+			{ count: 1, itemId: "Sandleaf Powder" },
+		],
+		producedItemId: "Dense Originium Powder",
+		producedCount: 1,
+		processingTime: 2,
+	},
+	{
+		machineId: "Grinding Unit",
+		ingredients: [
+			{ count: 2, itemId: "Ferrium Powder" },
+			{ count: 1, itemId: "Sandleaf Powder" },
+		],
+		producedItemId: "Dense Ferrium Powder",
+		producedCount: 1,
+		processingTime: 2,
+	},
+
+	{
+		machineId: "Refining Unit",
+		ingredients: [{ count: 1, itemId: "Dense Ferrium Powder" }],
+		producedItemId: "Steel",
+		producedCount: 1,
+		processingTime: 2,
+	},
+	{
+		machineId: "Fitting Unit",
+		ingredients: [{ count: 1, itemId: "Steel" }],
+		producedItemId: "Steel Part",
+		producedCount: 1,
+		processingTime: 2,
+	},
+
+	{
+		machineId: "Packaging Unit",
+		ingredients: [
+			{ count: 10, itemId: "Steel Part" },
+			{ count: 15, itemId: "Dense Originium Powder" },
+		],
+		producedItemId: "HC Valley Battery",
+		producedCount: 1,
+		processingTime: 10,
+	},
 ] as const satisfies readonly Recipe[];

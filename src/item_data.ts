@@ -33,6 +33,17 @@ export const ITEMS = [
 
 	{ id: "LC Valley Battery", name: "小容量谷地バッテリー" },
 	{ id: "SC Valley Battery", name: "中容量谷地バッテリー" },
+
+	{ id: "Sandleaf", name: "サンドリーフ" },
+	{ id: "Sandleaf Seed", name: "サンドリーフの種" },
+	{ id: "Sandleaf Powder", name: "サンドリーフ粉末" },
+
+	{ id: "Dense Originium Powder", name: "高密度源石粉末" },
+	{ id: "Dense Ferrium Powder", name: "高密度青鉄粉末" },
+	{ id: "Steel", name: "鋼" },
+	{ id: "Steel Part", name: "鋼製部品" },
+
+	{ id: "HC Valley Battery", name: "大容量谷地バッテリー" },
 ] as const satisfies readonly ItemBase[];
 
 export type ItemId = (typeof ITEMS)[number]["id"];

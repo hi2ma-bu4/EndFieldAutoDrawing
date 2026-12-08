@@ -167,6 +167,15 @@ export const MACHINES = [
 		powerRequired: 20,
 	},
 	{
+		id: "Grinding Unit",
+		name: "研磨機",
+		w: 3,
+		h: 6,
+		inputs: createSidePorts(3, 6, ["top"]),
+		outputs: createSidePorts(3, 6, ["bottom"]),
+		powerRequired: 50,
+	},
+	{
 		id: "Seed-Picking Unit",
 		name: "採種機",
 		w: 5,
@@ -330,6 +339,30 @@ export const WAREHOUSES = [
 			{ side: "bottom", position: 2, type: "A" },
 		],
 		powerRequired: 5,
+		restriction: "free",
+	},
+	{
+		// 倉庫連結ハブの起点。集成工業エリアに自由に設置できる (公式説明)。
+		// ベルト用ポートは持たず、搬出口 / 搬入口の付着先として機能する。
+		id: "Depot Bus Port",
+		name: "倉庫連結ハブ基礎",
+		w: 4,
+		h: 4,
+		inputs: [],
+		outputs: [],
+		powerRequired: 0,
+		restriction: "free",
+	},
+	{
+		// 倉庫連結ハブ基礎または他の稼働中のハブ部品と接続して初めて稼働する。
+		// 稼働中のハブに接して搬出口 / 搬入口を設置できる (公式説明)。
+		id: "Depot Bus Section",
+		name: "倉庫連結ハブ部品",
+		w: 8,
+		h: 4,
+		inputs: [],
+		outputs: [],
+		powerRequired: 0,
 		restriction: "free",
 	},
 ] as const satisfies readonly WarehouseBase[];
