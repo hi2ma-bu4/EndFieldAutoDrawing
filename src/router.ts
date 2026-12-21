@@ -18,6 +18,7 @@
  *   強制) を避けるための DP。指定は誘導であり強制ではない。
  */
 import type { Direction } from "./facilities_data";
+import { activeNow, runStepsSync, type ProgressSteps } from "./progress";
 
 /* ------------------------------------------------------------------ */
 /* 定数 (両ビルダーで同一)                                             */
@@ -25,8 +26,12 @@ import type { Direction } from "./facilities_data";
 
 /** ブリッジ化の追加コスト。ベルト迂回 (セル単価1) より重く、長い迂回よりは軽く置く */
 export const BRIDGE_COST = 3;
-/** ターンの追加コスト */
-export const TURN_COST = 0.3;
+/**
+ * ターンの追加コスト。ターンベルトはブリッジで跨げないため、曲がりの
+ * 多い経路は後続リンクの交差を塞ぐ。直進を強めに優遇する (実測:
+ * 大容量ラインで未配線リンクが減った)。
+ */
+export const TURN_COST = 2;
 /**
  * 経路同士を比較して選ぶときにブリッジへ上乗せするコスト。ブリッジは
  * ベルトと違って設置上限を消費する施設であり、交差そのものも避けたい
@@ -83,8 +88,14 @@ export interface RouteSearchResult {
 	cost: number;
 }
 
-/** セルへの進入可否とコスト。進入不可なら null、ブリッジ化する場合は bridge: true */
-export type EnterCell = (x: number, y: number, travelDir: Direction) => { cost: number; bridge: boolean } | null;
+/**
+ * セルへの進入可否とコスト。進入不可なら -1、進入可ならコストを返し、
+ * ブリッジ化する場合はコストに BRIDGE_FLAG を足して返す。
+ * オブジェクトを返さないのは、探索1回で数千回呼ばれるため
+ * (割り当てが探索コストの無視できない割合を占めた)。
+ */
+export const BRIDGE_FLAG = 100;
+export type EnterCell = (x: number, y: number, travelDir: Direction) => number;
 
 export interface RouteSearchOpts {
 	/** 探索範囲。未指定なら enter 側の判定に委ねる */
@@ -113,38 +124,79 @@ function searchRouteOnce(
 	const maxCost = opts.maxCost;
 	const bounds = opts.bounds ?? null;
 
-	/** セルへの進入コスト (セル単位ペナルティ込み)。進入不可なら null */
-	const enterInfo = (x: number, y: number, travelDir: Direction): { cost: number; bridge: boolean } | null => {
+	// セルへの進入コスト (セル単位ペナルティ込み)。進入不可なら -1、
+	// ブリッジ化は BRIDGE_FLAG 付きで返す (EnterCell と同じ符号化)。
+	const enterInfo = (x: number, y: number, travelDir: Direction): number => {
 		const info = enter(x, y, travelDir);
-		if (!info) return null;
-		const extra = cellPenalty?.get(key(x, y)) ?? 0;
-		return { cost: info.cost + extra, bridge: info.bridge };
+		if (info < 0 || !cellPenalty) return info;
+		return info + (cellPenalty.get(key(x, y)) ?? 0);
 	};
 
+	// 方向は数値で持つ (0=top,1=bottom,2=left,3=right)。
+	// push/pop の順序とコスト比較は従来どおりなので選ばれる経路は変わらない。
+	const DIR_INDEX: Record<Direction, number> = { top: 0, bottom: 1, left: 2, right: 3 };
+	const DIR_NAME: Direction[] = ["top", "bottom", "left", "right"];
+	const DX = [0, 0, -1, 1];
+	const DY = [-1, 1, 0, 0];
+	const TURN_L = [2, 3, 1, 0]; // TURN_LEFT の数値版
+	const TURN_R = [3, 2, 0, 1]; // TURN_RIGHT の数値版
 	interface State {
 		x: number;
 		y: number;
-		dir: Direction;
+		di: number;
 		bridge: boolean;
 		cost: number;
+		/** A* の優先度 (cost + ゴールまでのマンハッタン距離) */
+		f: number;
 		parent: State | null;
 	}
 	const startInfo = enterInfo(startX, startY, startDir);
-	if (!startInfo) return null;
+	if (startInfo < 0) return null;
+	const startBridge = startInfo >= BRIDGE_FLAG;
+	const startCost = startBridge ? startInfo - BRIDGE_FLAG : startInfo;
 
 	// 二分ヒープによる優先度付きキュー
 	const open: State[] = [];
-	const best = new Map<string, number>();
-	const stateKey = (s: State): string => `${s.x},${s.y},${s.dir},${s.bridge ? 1 : 0}`;
-	const pushState = (s: State): void => {
-		const k = stateKey(s);
-		if ((best.get(k) ?? Infinity) <= s.cost) return;
-		best.set(k, s.cost);
-		open.push(s);
+	// best は探索範囲サイズの型付き配列で持つ (Map の数値キーでも
+	// 探索の支配的コストだったため)。範囲外の開始セル等は Map に落とす。
+	// push/pop の順序とコスト比較は従来どおりなので経路は変わらない。
+	const bw = bounds ? bounds.maxX - bounds.minX + 1 : 0;
+	const bh = bounds ? bounds.maxY - bounds.minY + 1 : 0;
+	const useArray = bounds !== null && bw * bh <= 65536 &&
+		startX >= bounds.minX && startX <= bounds.maxX && startY >= bounds.minY && startY <= bounds.maxY;
+	// bestArr はモジュールレベルのスクラッチを再利用する。A* 1回ごとに
+	// 80x80x8 の Float64Array を確保して Infinity で埋めるのが確保・GC の
+	// 支配項だった。触れたキーだけを記録して終了時に戻すため、探索の
+	// 判定・順序・結果は従来と同一になる。
+	const bestArr = useArray ? acquireBestScratch(bw * bh * 8) : null;
+	const touched: number[] = [];
+	const bestMap = useArray ? null : new Map<number, number>();
+	const stateKey = (x: number, y: number, di: number, bridge: boolean): number =>
+		useArray
+			? ((x - bounds!.minX) * bh + (y - bounds!.minY)) * 8 + di * 2 + (bridge ? 1 : 0)
+			: ((x + 4096) * 8192 + (y + 4096)) * 8 + di * 2 + (bridge ? 1 : 0);
+	const getBest = (k: number): number => (bestArr ? bestArr[k]! : bestMap!.get(k) ?? Infinity);
+	const setBest = (k: number, v: number): void => {
+		if (bestArr) {
+			if (bestArr[k] === Infinity) touched.push(k);
+			bestArr[k] = v;
+		} else bestMap!.set(k, v);
+	};
+	const releaseScratch = (): void => {
+		if (!bestArr) return;
+		for (const k of touched) bestArr[k] = Infinity;
+	};
+	const pushState = (x: number, y: number, di: number, bridge: boolean, cost: number, parent: State | null): void => {
+		const k = stateKey(x, y, di, bridge);
+		if (getBest(k) <= cost) return;
+		setBest(k, cost);
+		// セル単価は最低1のためマンハッタン距離は許容的ヒューリスティック。
+		// 最適コストは変わらず、探索範囲だけが大きく絞れる。
+		open.push({ x, y, di, bridge, cost, f: cost + Math.abs(x - goalX) + Math.abs(y - goalY), parent });
 		let i = open.length - 1;
 		while (i > 0) {
 			const p = (i - 1) >> 1;
-			if (open[p]!.cost <= open[i]!.cost) break;
+			if (open[p]!.f <= open[i]!.f) break;
 			const tmp = open[p]!;
 			open[p] = open[i]!;
 			open[i] = tmp;
@@ -161,8 +213,8 @@ function searchRouteOnce(
 				const l = 2 * i + 1;
 				const r = 2 * i + 2;
 				let m = i;
-				if (l < open.length && open[l]!.cost < open[m]!.cost) m = l;
-				if (r < open.length && open[r]!.cost < open[m]!.cost) m = r;
+				if (l < open.length && open[l]!.f < open[m]!.f) m = l;
+				if (r < open.length && open[r]!.f < open[m]!.f) m = r;
 				if (m === i) break;
 				const tmp = open[m]!;
 				open[m] = open[i]!;
@@ -173,27 +225,31 @@ function searchRouteOnce(
 		return top;
 	};
 
-	for (const d of [startDir, TURN_LEFT[startDir], TURN_RIGHT[startDir]]) {
-		if (startInfo.bridge && d !== startDir) continue; // ブリッジ内では曲がれない
-		pushState({ x: startX, y: startY, dir: d, bridge: startInfo.bridge, cost: startInfo.cost + (d === startDir ? 0 : TURN_COST), parent: null });
+	const startDi = DIR_INDEX[startDir];
+	const goalDi = DIR_INDEX[goalDir];
+	pushState(startX, startY, startDi, startBridge, startCost, null);
+	if (!startBridge) {
+		// ブリッジ内では曲がれない
+		pushState(startX, startY, TURN_L[startDi]!, false, startCost + TURN_COST, null);
+		pushState(startX, startY, TURN_R[startDi]!, false, startCost + TURN_COST, null);
 	}
 	while (open.length > 0) {
 		const cur = popState();
-		if (cur.cost > (best.get(stateKey(cur)) ?? Infinity)) continue; // 古い状態
+		if (cur.cost > getBest(stateKey(cur.x, cur.y, cur.di, cur.bridge))) continue; // 古い状態
 		if (cur.cost > maxCost) continue;
-		if (cur.x === goalX && cur.y === goalY && cur.dir === goalDir) {
+		if (cur.x === goalX && cur.y === goalY && cur.di === goalDi) {
 			const cells: { x: number; y: number; dir: Direction }[] = [];
 			const conversions: { x: number; y: number }[] = [];
 			let node: State | null = cur;
 			while (node) {
-				cells.unshift({ x: node.x, y: node.y, dir: node.dir });
+				cells.unshift({ x: node.x, y: node.y, dir: DIR_NAME[node.di]! });
 				if (node.bridge) conversions.push({ x: node.x, y: node.y });
 				node = node.parent;
 			}
-			const seen = new Set<string>();
+			const seen = new Set<number>();
 			let dup = false;
 			for (const c of cells) {
-				const k = key(c.x, c.y);
+				const k = (c.x + 4096) * 8192 + (c.y + 4096);
 				if (seen.has(k)) {
 					dup = true;
 					break;
@@ -205,23 +261,38 @@ function searchRouteOnce(
 				// 違う: 最安経路がたまたま交差しただけのことが多い。
 				// 交差セルを呼び出し側に返し、ペナルティを付けて再探索する。
 				dupOut.cells = cells;
+				releaseScratch();
 				return null;
 			}
+			releaseScratch();
 			return { cells, conversions, cost: cur.cost };
 		}
-		// 状態の dir は「このセルを出る向き」。次のセルへは必ず dir 方向へ進み、
+		// 状態の di は「このセルを出る向き」。次のセルへは必ず di 方向へ進み、
 		// 次のセルを出る向きは直進か左右ターンになる。
-		const nx = cur.x + DIR_DELTA[cur.dir].dx;
-		const ny = cur.y + DIR_DELTA[cur.dir].dy;
+		const nx = cur.x + DX[cur.di]!;
+		const ny = cur.y + DY[cur.di]!;
 		if (bounds && (nx < bounds.minX || nx > bounds.maxX || ny < bounds.minY || ny > bounds.maxY)) continue;
-		const info = enterInfo(nx, ny, cur.dir);
-		if (!info) continue;
-		const nextDirs = info.bridge ? [cur.dir] : [cur.dir, TURN_LEFT[cur.dir], TURN_RIGHT[cur.dir]];
-		for (const nd of nextDirs) {
-			pushState({ x: nx, y: ny, dir: nd, bridge: info.bridge, cost: cur.cost + info.cost + (nd === cur.dir ? 0 : TURN_COST), parent: cur });
+		const info = enterInfo(nx, ny, DIR_NAME[cur.di]!);
+		if (info < 0) continue;
+		const bridge = info >= BRIDGE_FLAG;
+		const baseCost = cur.cost + (bridge ? info - BRIDGE_FLAG : info);
+		pushState(nx, ny, cur.di, bridge, baseCost, cur);
+		if (!bridge) {
+			pushState(nx, ny, TURN_L[cur.di]!, false, baseCost + TURN_COST, cur);
+			pushState(nx, ny, TURN_R[cur.di]!, false, baseCost + TURN_COST, cur);
 		}
 	}
+	releaseScratch();
 	return null;
+}
+
+/** bestArr 用スクラッチ (単一スレッドの探索を前提に再利用する) */
+let bestScratch: Float64Array | null = null;
+function acquireBestScratch(size: number): Float64Array {
+	if (!bestScratch || bestScratch.length < size) {
+		bestScratch = new Float64Array(size).fill(Infinity);
+	}
+	return bestScratch;
 }
 
 /**
@@ -287,6 +358,8 @@ export interface SelectBestRouteOpts<T, R extends RouteSearchResult = RouteSearc
 	tieBreak?: (route: R, candidate: RouteCandidate<T>) => number;
 	/** 理論下限+1以内で打ち切る早期終了 (既定 true) */
 	earlyExit?: boolean;
+	/** 最初の成功の後に試す候補数の上限 (既定: 無制限)。成功後の改善探索だけを縛り、成功前の候補は削らない */
+	improveEvals?: number;
 }
 
 export interface BestRoute<T, R extends RouteSearchResult = RouteSearchResult> {
@@ -307,25 +380,55 @@ export function selectBestRoute<T, R extends RouteSearchResult>(
 	tryRoute: (candidate: RouteCandidate<T>) => R | null,
 	opts: SelectBestRouteOpts<T, R> = {},
 ): BestRoute<T, R> | null {
+	return runStepsSync(selectBestRouteSteps(candidates, tryRoute, opts));
+}
+
+/**
+ * selectBestRoute の本体。候補1件の経路探索ごとに進捗を yield する
+ * (候補評価の繰り返しが配線計算の支配項であり、ここで譲れないと
+ * 画面が候補数ぶん固まる)。yield する進捗は汎用の段階名であり、
+ * 呼び出し側が自分の段階・件数に写し替える前提。
+ */
+export function* selectBestRouteSteps<T, R extends RouteSearchResult>(
+	candidates: RouteCandidate<T>[],
+	tryRoute: (candidate: RouteCandidate<T>) => R | null,
+	opts: SelectBestRouteOpts<T, R> = {},
+): ProgressSteps<BestRoute<T, R> | null> {
 	const score = opts.score ?? ((route, c) => route.cost + BRIDGE_SELECT_EXTRA * route.conversions.length + (c.penalty ?? 0));
 	const sorted = [...candidates].sort((a, b) => a.lowerBound - b.lowerBound);
 	const minBound = sorted.length > 0 ? sorted[0]!.lowerBound : Infinity;
 	const maxTries = opts.maxTries ?? sorted.length;
 	const maxEvals = opts.maxEvals ?? Infinity;
 	const earlyExit = opts.earlyExit ?? true;
+	const improveEvals = opts.improveEvals ?? Infinity;
 	let best: BestRoute<T, R> | null = null;
 	let bestTie = Infinity;
 	let evals = 0;
+	let evalsAtFirstBest = -1;
+	let lastYieldAt = 0;
 	for (const c of sorted.slice(0, maxTries)) {
 		if (best && c.lowerBound >= best.selCost) break;
 		if (evals >= maxEvals) break;
+		// 最初の成功から improveEvals 件を試したら打ち切る。最初の成功
+		// は大抵1件目で得られ、成功後の改善探索が評価回数の大半を占める
+		// ため、ここを縛るのが効く。成功前の候補は削らないので、引ける
+		// 経路が引けなくなることはない。
+		if (best && evalsAtFirstBest >= 0 && evals - evalsAtFirstBest >= improveEvals) break;
 		evals++;
+		// yield は8ms間隔に間引く。候補評価ごとの進捗オブジェクト生成が
+		// スマホでのGC圧になっていた。計算順序と結果は変わらない。
+		const nowMs = activeNow();
+		if (nowMs - lastYieldAt >= 8) {
+			lastYieldAt = nowMs;
+			yield { stage: "配線候補評価", detail: `${evals}件目` };
+		}
 		const route = tryRoute(c);
 		if (!route) continue;
 		const selCost = score(route, c);
 		if (best && selCost > best.selCost) continue;
 		const tie = opts.tieBreak ? opts.tieBreak(route, c) : 0;
 		if (!best || selCost < best.selCost || (selCost === best.selCost && tie < bestTie)) {
+			if (!best) evalsAtFirstBest = evals;
 			best = { candidate: c, route, selCost };
 			bestTie = tie;
 		}

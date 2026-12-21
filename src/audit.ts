@@ -11,6 +11,7 @@ import { FactoryMap } from "./factory";
 import type { Direction, PlacedFacility } from "./facilities_data";
 import type { LayoutResult } from "./layout";
 import { getRotatedDimensions, rotateDirection } from "./utils";
+import { hubPattern, type HubPatternId } from "./hub";
 
 const HUB_DELTA: Record<Direction, { dx: number; dy: number }> = {
 	top: { dx: 0, dy: -1 },
@@ -33,7 +34,7 @@ export function isHubFacilityId(id: string): boolean {
  * 足りる) とし、基礎から到達できる部品だけが稼働中になる。基礎に繋がっ
  * ていない部品は機能せず、そこに付けた搬出口 / 搬入口も機能しない。
  */
-export function hubNetworkState(placements: readonly PlacedFacility[]): { hubIndices: Set<number>; activeHubs: Set<number> } {
+export function hubNetworkState(placements: readonly PlacedFacility[], patternId?: HubPatternId): { hubIndices: Set<number>; activeHubs: Set<number> } {
 	const hubIndices = new Set<number>();
 	placements.forEach((pf, i) => {
 		if (isHubFacilityId(pf.facility.id)) hubIndices.add(i);
@@ -61,8 +62,11 @@ export function hubNetworkState(placements: readonly PlacedFacility[]): { hubInd
 	};
 	const activeHubs = new Set<number>();
 	const queue: number[] = [];
+	// 四号谷地の固定ハブは基礎が無く、既設部品そのものが稼働する。
+	// 武陵の自由配置では基礎に接続した部品だけが稼働する。
+	const fixed = hubPattern(patternId).placement === "fixed-perimeter";
 	for (const i of hubIndices) {
-		if (placements[i]!.facility.id === "Depot Bus Port") {
+		if (fixed || placements[i]!.facility.id === "Depot Bus Port") {
 			activeHubs.add(i);
 			queue.push(i);
 		}
@@ -174,16 +178,26 @@ export function checkBounds(result: LayoutResult): string[] {
 	let minY = Infinity;
 	let maxX = -Infinity;
 	let maxY = -Infinity;
+	const pat = hubPattern(result.hubPattern);
+	const fixed = pat.placement === "fixed-perimeter";
+	const out = 4 - pat.insideDepth; // 固定部品が範囲外へ出る半分 (2マス)
 	for (const pf of result.facilities) {
 		const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
-		if (pf.x < 0 || pf.y < 0) {
+		// 四号谷地の固定部品だけは境界を跨ぎ、半分 (2マス) が設置範囲の
+		// 外に出るのが実機の形。それ以外の施設の負座標・はみ出しは不可。
+		const isFixedSection = fixed && pf.facility.id === "Depot Bus Section";
+		// 角の部品は上辺と左辺の両境界を跨ぐため x=-6 まで許す
+		const allowedNegX = isFixedSection && pf.rotation === 90 ? -out : isFixedSection && pf.y === -out ? -6 : 0;
+		const allowedNegY = isFixedSection && pf.rotation === 0 ? -out : 0;
+		if (pf.x < allowedNegX || pf.y < allowedNegY) {
 			errors.push(`負座標の施設: ${pf.facility.name} (${pf.x},${pf.y})`);
 		}
 		if (pf.x + w > result.width || pf.y + h > result.height) {
 			errors.push(`外接矩形からはみ出す施設: ${pf.facility.name} (${pf.x},${pf.y}) ${w}x${h} (申告 ${result.width}x${result.height})`);
 		}
-		minX = Math.min(minX, pf.x);
-		minY = Math.min(minY, pf.y);
+		// 外接は設置範囲内の部分だけで測る (範囲外の半分は数えない)
+		minX = Math.min(minX, Math.max(pf.x, 0));
+		minY = Math.min(minY, Math.max(pf.y, 0));
 		maxX = Math.max(maxX, pf.x + w - 1);
 		maxY = Math.max(maxY, pf.y + h - 1);
 	}
@@ -264,7 +278,7 @@ export function checkPhysicalConnectivity(result: LayoutResult): string[] {
 	});
 	const liveOut = new Set<string>();
 	const liveIn = new Set<string>();
-	const { activeHubs } = hubNetworkState(placements);
+	const { activeHubs } = hubNetworkState(placements, result.hubPattern);
 	placements.forEach((pf, i) => {
 		// 倉庫からの搬出の起点は2つある: 協約核心自身の出力ポート (核心は
 		// 自身のポートで倉庫と直接搬出入する) と、稼働中の倉庫連結ハブに
@@ -290,6 +304,49 @@ export function checkPhysicalConnectivity(result: LayoutResult): string[] {
 			}
 		}
 	});
+	// 協約核心は1エリアに1つだけ存在し、移動はできるが増やせない
+	{
+		const cores = placements.filter((pf) => pf.facility.id === "Agreement Core").length;
+		if (cores !== 1) errors.push(`協約核心は1つだけ設置されます (現在${cores}個)`);
+	}
+	// マップ別ハブパターンの制約 (docs/depot-bus-spec.md)
+	{
+		const pat = hubPattern(result.hubPattern);
+		const sections = placements.filter((pf) => pf.facility.id === "Depot Bus Section");
+		const bases = placements.filter((pf) => pf.facility.id === "Depot Bus Port");
+		if (pat.placement === "fixed-perimeter") {
+			if (bases.length > 0) errors.push(`${pat.name}では倉庫連結ハブ基礎は存在しません (固定部品が既設)`);
+			// 固定ハブの辺はパターンごとに違う: 中枢は上辺+左辺のL字、
+			// サブは上辺1辺のみ。部品は境界を跨いで半分が範囲外に出る。
+			// ハブを使うラインでは、使わない区間も含めその辺の端から端
+			// まで部品列が連続していなければならない (必要最低限だけ
+			// 置く形は実機に無い)。ハブを全く使わない核心のみのラインは
+			// ハブ区間を割り当てていないものとして対象外にする。
+			const usesHub = sections.length > 0 || placements.some((pf) => pf.facility.id === "Depot Unloader" || pf.facility.id === "Depot Loader");
+			if (usesHub) {
+				const out = 4 - pat.insideDepth;
+				const topCover = new Array<boolean>(result.width).fill(false);
+				const leftCover = new Array<boolean>(result.height).fill(false);
+				// 角 (y<深さ) は上辺部品が左辺の内側も覆う
+				for (let y = 0; y < Math.min(pat.insideDepth, result.height); y++) leftCover[y] = true;
+				for (const pf of sections) {
+					if (pf.rotation === 0 && pf.y === -out && pat.edges.includes("top")) {
+						for (let x = Math.max(pf.x, 0); x < Math.min(pf.x + 8, result.width); x++) topCover[x] = true;
+					} else if (pf.rotation === 90 && pf.x === -out && pat.edges.includes("left")) {
+						for (let y = Math.max(pf.y, 0); y < Math.min(pf.y + 8, result.height); y++) leftCover[y] = true;
+					} else {
+						errors.push(`固定ハブ部品が${pat.shape} (上辺 y=${-out}${pat.edges.includes("left") ? ` / 左辺 x=${-out}` : ""}) にありません: (${pf.x},${pf.y}) 回転${pf.rotation}`);
+					}
+				}
+				if (pat.edges.includes("top") && topCover.some((c) => !c)) errors.push(`固定ハブの上辺に欠けがあります (常設障害物として端から端まで必要)`);
+				if (pat.edges.includes("left") && leftCover.some((c) => !c)) errors.push(`固定ハブの左辺に欠けがあります (常設障害物として端から端まで必要)`);
+			}
+		} else {
+			if (sections.length > 0 && bases.length === 0) errors.push(`${pat.name}では倉庫連結ハブ基礎が起点として必要です`);
+			if (pat.sectionLimit !== null && sections.length > pat.sectionLimit)
+				errors.push(`倉庫連結ハブ部品が${pat.name}の上限${pat.sectionLimit}個を超えています (${sections.length}個)`);
+		}
+	}
 	const propagateLive = (): void => {
 		let changed = true;
 		while (changed) {

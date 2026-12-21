@@ -55,11 +55,12 @@ import {
 	type ItemId,
 	type Recipe,
 } from "./data";
-import { getPlantLoop, planProduction, type ProductionPlan } from "./engine";
+import { getPlantLoop, planProduction, planProductionExact, type ProductionPlan } from "./engine";
 import type { Direction, PlacedFacility, PowerLine, Rotation } from "./facilities_data";
 import type { ConnectionRecord, LayoutResult, MachineInstance } from "./layout";
 import {
 	BRIDGE_COST,
+	BRIDGE_FLAG,
 	BRIDGE_SELECT_EXTRA,
 	DIR_DELTA,
 	OPPOSITE,
@@ -68,11 +69,13 @@ import {
 	frontDist,
 	monotoneMatch,
 	searchRoute,
-	selectBestRoute,
+	selectBestRouteSteps,
 	type EnterCell,
 	type RouteCandidate,
 } from "./router";
 import { getRotatedDimensions, rotateDirection, rotatePort } from "./utils";
+import { activeNow, mapSteps, runStepsSync, type ProgressSteps } from "./progress";
+import { completeFixedHub, hubPattern, type HubPatternId } from "./hub";
 
 /* ------------------------------------------------------------------ */
 /* 定数                                                                */
@@ -145,6 +148,9 @@ interface BridgeCellInfo {
 }
 
 class Grid {
+	/** 協約核心の位置と搬入専用列 (placeInfra が設定する) */
+	coreX = CORE_X;
+	deliveryColX = DELIVERY_COL_X;
 	readonly state = new Uint8Array(PLOT_WIDTH * PLOT_HEIGHT);
 	/** 機械を置けないセル (インフラ前面・搬入予約など) */
 	readonly machineBlock = new Uint8Array(PLOT_WIDTH * PLOT_HEIGHT);
@@ -224,8 +230,11 @@ interface RouteOpts {
 	/** 供給専用チャネル (トランク列 + 機械の前面行) の外のセルへの追加コスト */
 	supplyChannel?: boolean;
 	channelCells?: ReadonlySet<string> | null;
+	trunkCols?: ReadonlySet<number>;
 	/** セルごとの追加コスト (呼び出し側の都合によるペナルティ) */
 	cellPenalty?: ReadonlyMap<string, number> | null;
+	/** 交渉型配線の緩和探索: 既存ベルト/ブリッジも高コストで通れる */
+	relaxed?: boolean;
 }
 
 /**
@@ -256,25 +265,26 @@ function routeCells(
 	const enter: EnterCell = (x, y, travelDir) => {
 		const st = grid.at(x, y);
 		if (st === CELL_FREE) {
-			if (!delivery && x === DELIVERY_COL_X) return null; // 搬入専用列
-			if (!delivery && y === CORE_FRONT_ROW_Y && x >= CORE_X) return null; // 搬入の最終アプローチ行
+			if (!delivery && x === grid.deliveryColX) return -1; // 搬入専用列
+			if (!delivery && y === CORE_FRONT_ROW_Y && x >= grid.coreX) return -1; // 搬入の最終アプローチ行
 			let cost = 1;
 			if (soft && (x < soft.x0 || x > soft.x1 || y < soft.y0 || y > soft.y1)) cost += outsidePenalty;
-			if (TRUNK_COLS.has(x)) cost += opts.trunkPenalty ?? 0;
+			if ((opts.trunkCols ?? TRUNK_COLS).has(x)) cost += opts.trunkPenalty ?? 0;
 			if (opts.supplyChannel && !(opts.channelCells?.has(key(x, y)) ?? false)) cost += 1.2;
-			return { cost, bridge: false };
+			return cost;
 		}
+		if (opts.relaxed && (st === CELL_BELT || st === CELL_BRIDGE)) return 6;
 		if (st === CELL_BELT) {
 			const info = grid.belts.get(key(x, y));
-			if (!info) return null;
+			if (!info) return -1;
 			// 直進ベルトだけがブリッジで跨げる (ターンベルトは跨げない)
-			if (OPPOSITE[info.from] !== info.to) return null;
+			if (OPPOSITE[info.from] !== info.to) return -1;
 			const axisVertical = info.to === "top" || info.to === "bottom";
 			const travelVertical = travelDir === "top" || travelDir === "bottom";
-			if (axisVertical === travelVertical) return null;
-			return { cost: BRIDGE_COST, bridge: true };
+			if (axisVertical === travelVertical) return -1;
+			return BRIDGE_COST + BRIDGE_FLAG;
 		}
-		return null; // SOLID / BRIDGE は進入不可
+		return -1; // SOLID / BRIDGE は進入不可
 	};
 
 	return searchRoute(enter, startX, startY, startDir, goalX, goalY, goalDir, {
@@ -410,7 +420,9 @@ interface Slot {
  *   3対1…) が自然に得られる。
  * - 植物ループ: 種の需要 (栽培機) は採種機の供給から、戻りの需要
  *   (採種機の植物入力) は栽培機の供給から「先に」確保し、残った栽培機の
- *   供給だけを正味の消費者へ回す。二股 (50%分割) の構造を保つため。
+ *   供給だけを正味の消費者へ回す。種の供給は採種機ごとに交互に割り当て、
+ *   各採種機が戻り+正味の独立ループ組を持つ並列構成にする (倍化
+ *   カスケードにしない)。
  * - 原料: 消費者ごとに supply リンク (供給点は後で割り当てる)。
  * - 最終製品: 段0インスタンスの供給スロットは delivery リンクへ。
  *   余った中間品の供給スロットは surplus リンク (貯蔵箱) へ。
@@ -472,9 +484,25 @@ function buildLinks(plan: ProductionPlan, instances: GInstance[]): GLink[] {
 	};
 	const matchDemand = (item: ItemId, demand: Slot & { consumer: GInstance }, pool: Slot[]): boolean => {
 		const s = takeSupply(item, demand.flow, pool);
-		if (!s) return false;
-		push({ kind: "stage", item, flow: demand.flow, from: s.inst, to: demand.consumer });
-		return true;
+		if (s) {
+			push({ kind: "stage", item, flow: demand.flow, from: s.inst, to: demand.consumer });
+			return true;
+		}
+		// 同量スロットが無い場合は供給スロットを分割して需要を満たす。
+		// 非釣合構成 (稼働率100%でない台数切り上げ構成) では端数
+		// スロットが残り、同量一致だけでは需要が未割当になる。
+		const total = pool.reduce((sum, x) => sum + x.flow, 0);
+		if (total < demand.flow - 1e-9) return false;
+		let remaining = demand.flow;
+		while (remaining > 1e-9 && pool.length > 0) {
+			const slot = pool[0]!;
+			const flow = Math.min(slot.flow, remaining);
+			push({ kind: "stage", item, flow, from: slot.inst, to: demand.consumer });
+			slot.flow -= flow;
+			remaining -= flow;
+			if (slot.flow <= 1e-9) pool.shift();
+		}
+		return remaining <= 1e-9;
 	};
 
 	// 植物ループの内部リンクを先に確保する
@@ -486,7 +514,29 @@ function buildLinks(plan: ProductionPlan, instances: GInstance[]): GLink[] {
 	for (const plantItem of loopItems) {
 		const loop = getPlantLoop(plantItem)!;
 		const seedItem = loop.seedItem;
-		const seedPool = [...(suppliesByItem.get(seedItem) ?? [])].sort((a, b) => byStageIndex(a.inst, b.inst));
+		// 種の供給スロットは採種機ごとに交互に並べる。台順のまま逐次に
+		// 突き合わせると、先の採種機が「戻り専用の栽培機」だけを養い、
+		// 次の採種機が「正味専用の栽培機」だけを養う倍化カスケード
+		// (種を育てて種にしてまた育てる直列構造) になる。交互にすると
+		// 各採種機が戻り1台+正味1台の独立したループ組を持ち、需要増には
+		// ループの並列追加で応える形になる (layout.ts のペアリングと同型)。
+		const seedSlotsByPicker = new Map<GInstance, Slot[]>();
+		for (const s of [...(suppliesByItem.get(seedItem) ?? [])].sort((a, b) => byStageIndex(a.inst, b.inst))) {
+			const list = seedSlotsByPicker.get(s.inst) ?? [];
+			list.push(s);
+			seedSlotsByPicker.set(s.inst, list);
+		}
+		const seedPool: Slot[] = [];
+		for (let round = 0; ; round++) {
+			let added = false;
+			for (const list of seedSlotsByPicker.values()) {
+				if (round < list.length) {
+					seedPool.push(list[round]!);
+					added = true;
+				}
+			}
+			if (!added) break;
+		}
 		const plantPool = [...(suppliesByItem.get(plantItem) ?? [])].sort((a, b) => byStageIndex(a.inst, b.inst));
 		// 種の需要 (栽培機) ← 採種機の供給
 		for (const d of [...(demandsByItem.get(seedItem) ?? [])].sort((a, b) => byStageIndex(a.consumer, b.consumer))) {
@@ -549,37 +599,67 @@ interface Infra {
 	sources: SourcePort[];
 	/** 搬入口 (製品の搬入先ポート)。核心の下面・上面入力ポート */
 	deliveryPorts: GPort[];
+	coreX: number;
 }
 
-function placeInfra(grid: Grid): Infra {
+function placeInfra(grid: Grid, blockTrunks = true, supplySlots = 30, coreX = CORE_X, supplySpines: number[] = [], hubPatternId?: HubPatternId): Infra {
+	// 核心は機械群の右端近くに置く。右端固定 (x=70) だと小規模ラインでも
+	// 外接幅が79に張り付き、占有面積が実態より大きくなる。
+	grid.coreX = coreX;
+	grid.deliveryColX = Math.min(PLOT_WIDTH - 1, coreX + AGREEMENT_CORE.w);
+	// 供給スロット数に応じてハブスパインの長さを決める。核心の使える
+	// 出力は左面3ポート (右面は搬入専用列に面して使えない) のため、
+	// 残りを搬出口で賄う。搬出口は上辺と左辺に分け、左辺は消費者が
+	// 下方に広がる大規模ラインでも近い供給点を持てるよう下まで伸ばす。
+	// 以前は左辺が y=40 で止まり、下半分の原料消費者は上辺から何十マスも
+	// 供給ベルトを引くしかなく、供給配線の失敗が集中していた。
+	const pat = hubPattern(hubPatternId);
+	const fixed = pat.placement === "fixed-perimeter";
+	// 固定ハブは辺が決まっている: 中枢は上+左、サブは上1辺のみ。
+	// 内部の供給スパイン (自由配置の形) は固定パターンでは置けない。
+	if (fixed) supplySpines = [];
+	const unloadersNeeded = Math.max(0, supplySlots - 3);
+	// スロットは必要数ぴったりではなく選択肢として多めに用意する。
+	// 使われなかった搬出口とハブ部品は組み立て時に除去されるため、
+	// 選択肢の多さは占有に残らず、近い供給点を選べる利点だけが残る。
+	const topUnloaders = unloadersNeeded > 0 ? (fixed && !pat.edges.includes("left") ? Math.max(16, unloadersNeeded) : 16) : 0;
+	const leftUnloaders = unloadersNeeded > 0 && (!fixed || pat.edges.includes("left")) ? (supplySlots > 20 ? 18 : 10) : 0;
+	const topSections = Math.min(Math.ceil(topUnloaders / 2), Math.max(1, Math.floor((coreX - 4) / DEPOT_BUS_SECTION.w)));
+	const leftSections = Math.ceil(leftUnloaders / 2);
 	const facilities: PlacedFacility[] = [];
 	const sources: SourcePort[] = [];
 
-	// 倉庫連結ハブ基礎 (起点) と上辺スパイン (部品 x8)
+	// 倉庫連結ハブ基礎 (起点) と上辺スパイン
 	facilities.push({ facility: DEPOT_BUS_PORT, x: 0, y: 0, rotation: 0 });
 	grid.setSolidRect(0, 0, DEPOT_BUS_PORT.w, DEPOT_BUS_PORT.h);
-	for (let sx = 4; sx + DEPOT_BUS_SECTION.w <= 68; sx += DEPOT_BUS_SECTION.w) {
+	for (let i = 0, sx = 4; i < topSections; i++, sx += DEPOT_BUS_SECTION.w) {
 		facilities.push({ facility: DEPOT_BUS_SECTION, x: sx, y: 0, rotation: 0 });
 		grid.setSolidRect(sx, 0, DEPOT_BUS_SECTION.w, DEPOT_BUS_SECTION.h);
 	}
 	// 左辺スパイン (部品を 90 度回転して縦に連結)
-	for (let sy = 4; sy + DEPOT_BUS_SECTION.w <= 40; sy += DEPOT_BUS_SECTION.w) {
+	for (let i = 0, sy = 4; i < leftSections; i++, sy += DEPOT_BUS_SECTION.w) {
 		facilities.push({ facility: DEPOT_BUS_SECTION, x: 0, y: sy, rotation: 90 });
 		grid.setSolidRect(0, sy, DEPOT_BUS_SECTION.h, DEPOT_BUS_SECTION.w);
 	}
 
+
+	// 固定ハブの範囲内深さ2マスは端から端まで常設障害物。機械も
+	// ベルトも置けないよう、区画いっぱいに予約する (補完時に重ならない)
+	if (fixed && pat.edges.includes("top")) grid.setSolidRect(0, 0, PLOT_WIDTH, pat.insideDepth);
+	if (fixed && pat.edges.includes("left")) grid.setSolidRect(0, 0, pat.insideDepth, PLOT_HEIGHT);
+
 	// 協約核心 (上辺スパインの右端下)
-	facilities.push({ facility: AGREEMENT_CORE, x: CORE_X, y: CORE_Y, rotation: 0 });
-	grid.setSolidRect(CORE_X, CORE_Y, AGREEMENT_CORE.w, AGREEMENT_CORE.h);
-	for (const p of globalPorts(AGREEMENT_CORE.w, AGREEMENT_CORE.h, AGREEMENT_CORE.outputs, CORE_X, CORE_Y, 0)) {
+	facilities.push({ facility: AGREEMENT_CORE, x: coreX, y: CORE_Y, rotation: 0 });
+	grid.setSolidRect(coreX, CORE_Y, AGREEMENT_CORE.w, AGREEMENT_CORE.h);
+	for (const p of globalPorts(AGREEMENT_CORE.w, AGREEMENT_CORE.h, AGREEMENT_CORE.outputs, coreX, CORE_Y, 0)) {
 		sources.push({ kind: "core", port: p, item: null, remaining: BELT_RATE, unloader: null, used: false });
 	}
-	const deliveryPorts = globalPorts(AGREEMENT_CORE.w, AGREEMENT_CORE.h, AGREEMENT_CORE.inputs, CORE_X, CORE_Y, 0)
+	const deliveryPorts = globalPorts(AGREEMENT_CORE.w, AGREEMENT_CORE.h, AGREEMENT_CORE.inputs, coreX, CORE_Y, 0)
 		// 下面 (クラスタ側) を優先し、上面は予備
 		.sort((a, b) => (a.dir === "bottom" ? 0 : 1) - (b.dir === "bottom" ? 0 : 1));
 
 	// 倉庫搬出口スロット: 上辺スパインの下側 (回転0、ポートは下向き)
-	for (let sx = 4; sx + DEPOT_BUS_SECTION.w <= 68; sx += DEPOT_BUS_SECTION.w) {
+	for (let i = 0, sx = 4; i < topSections; i++, sx += DEPOT_BUS_SECTION.w) {
 		for (const ox of [sx, sx + 3]) {
 			const pf: PlacedFacility = { facility: DEPOT_UNLOADER, x: ox, y: 4, rotation: 0 };
 			const port = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, ox, 4, 0)[0]!;
@@ -587,11 +667,30 @@ function placeInfra(grid: Grid): Infra {
 		}
 	}
 	// 倉庫搬出口スロット: 左辺スパインの右側 (回転270、ポートは右向き)
-	for (let sy = 4; sy + DEPOT_BUS_SECTION.w <= 40; sy += DEPOT_BUS_SECTION.w) {
+	for (let i = 0, sy = 4; i < leftSections; i++, sy += DEPOT_BUS_SECTION.w) {
 		for (const oy of [sy + 1, sy + 4]) {
 			const pf: PlacedFacility = { facility: DEPOT_UNLOADER, x: 4, y: oy, rotation: 270 };
 			const port = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, 4, oy, 270)[0]!;
 			sources.push({ kind: "unloader", port, item: null, remaining: BELT_RATE, unloader: pf, used: false });
+		}
+	}
+	// モジュール境界の供給スパイン: ハブ部品を縦に連結し、両側に搬出口を
+	// 付ける。原料消費者が内側にあっても、供給は境界列から短く届く。
+	// 上辺スパインに接する位置から下へ伸ばすため、基礎まで連結する。
+	if (supplySpines.length > 0) {
+		for (const hubX of supplySpines) {
+			for (let sy = 4; sy + DEPOT_BUS_SECTION.w <= PLOT_HEIGHT; sy += DEPOT_BUS_SECTION.w) {
+				facilities.push({ facility: DEPOT_BUS_SECTION, x: hubX, y: sy, rotation: 90 });
+				grid.setSolidRect(hubX, sy, DEPOT_BUS_SECTION.h, DEPOT_BUS_SECTION.w);
+				for (const oy of [sy + 1, sy + 4]) {
+					const leftPf: PlacedFacility = { facility: DEPOT_UNLOADER, x: hubX - 1, y: oy, rotation: 90 };
+					const leftPort = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, hubX - 1, oy, 90)[0]!;
+					sources.push({ kind: "unloader", port: leftPort, item: null, remaining: BELT_RATE, unloader: leftPf, used: false });
+					const rightPf: PlacedFacility = { facility: DEPOT_UNLOADER, x: hubX + 4, y: oy, rotation: 270 };
+					const rightPort = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, hubX + 4, oy, 270)[0]!;
+					sources.push({ kind: "unloader", port: rightPort, item: null, remaining: BELT_RATE, unloader: rightPf, used: false });
+				}
+			}
 		}
 	}
 	// 搬出口の占有と前面セル (機械を置けない) を先に確保する。
@@ -609,14 +708,14 @@ function placeInfra(grid: Grid): Infra {
 		grid.blockRect(p.x + DIR_DELTA[p.dir].dx, p.y + DIR_DELTA[p.dir].dy, 1, 1);
 	}
 	// 搬入専用列と核心下面の前面行には機械を置かない
-	grid.blockRect(DELIVERY_COL_X, 0, 1, PLOT_HEIGHT);
-	grid.blockRect(CORE_X, CORE_FRONT_ROW_Y, AGREEMENT_CORE.w, 1);
+	grid.blockRect(grid.deliveryColX, 0, 1, PLOT_HEIGHT);
+	grid.blockRect(coreX, CORE_FRONT_ROW_Y, AGREEMENT_CORE.w, 1);
 	// 供給トランク列: 機械を置かず、縦方向の幹線として空ける。
 	// 帯状に詰めた機械群を供給ベルトが縦断するには、機械の無い列が
 	// 要る (ユーザーの手組み構成でもトランク列が構造の背骨になっている)。
-	for (const tx of TRUNK_COLS) grid.blockRect(tx, 0, 1, PLOT_HEIGHT);
+	if (blockTrunks) for (const tx of TRUNK_COLS) grid.blockRect(tx, 0, 1, PLOT_HEIGHT);
 
-	return { facilities, sources, deliveryPorts };
+	return { facilities, sources, deliveryPorts, coreX };
 }
 
 /** 供給トランク列 (機械配置禁止・ベルト専用の縦幹線) */
@@ -638,7 +737,418 @@ const TRUNK_COLS: ReadonlySet<number> = new Set([5, 24, 48, 68]);
  * - 既配置機械の入力ポート前面行は覆わない (そこは将来ベルトが通る)。
  * - 候補が無い機械は空き走査で仮置きし、第3フェーズの改良で寄せる。
  */
-function placeMachines(grid: Grid, plan: ProductionPlan, instances: GInstance[], links: GLink[]): void {
+/**
+ * 機械配置 (第1フェーズ)。機械1台・候補1件の区切りで進捗を yield する。
+ * fraction は大規模ビルド全体に対する配分 (配置は 0〜0.1) の中で、
+ * 配置済み台数の割合で進む。
+ */
+function* placeMachinesLattice(grid: Grid, plan: ProductionPlan, instances: GInstance[], cols = 9, pitchX = 7, pitchY = 7, originX = 8, originY = 7): ProgressSteps<void> {
+	const loopKind = new Map<Recipe, number>();
+	for (const rp of plan.recipes) {
+		const loop = getPlantLoop(rp.recipe.producedItemId);
+		if (loop) {
+			loopKind.set(loop.seedRecipe, 0);
+			loopKind.set(loop.plantRecipe, 1);
+		}
+	}
+	const ordered = [...instances].sort(
+		(a, b) =>
+			b.stage - a.stage ||
+			(loopKind.get(a.recipe) ?? 2) - (loopKind.get(b.recipe) ?? 2) ||
+			instances.indexOf(a) - instances.indexOf(b),
+	);
+	// cols/pitch/origin は引数で受ける
+	let slot = 0;
+	for (const inst of ordered) {
+		const m = getMachine(inst.recipe.machineId);
+		let done = false;
+		while (!done && slot < cols * 12) {
+			const x = originX + (slot % cols) * pitchX;
+			const y = originY + Math.floor(slot / cols) * pitchY;
+			slot++;
+			if (grid.canPlaceMachine(x, y, m.w, m.h)) {
+				inst.x = x;
+				inst.y = y;
+				inst.rotation = 0;
+				inst.w = m.w;
+				inst.h = m.h;
+				inst.placed = true;
+				grid.setSolidRect(x, y, m.w, m.h);
+				done = true;
+			}
+		}
+		yield {
+			stage: "機械配置",
+			detail: `${instances.filter((i) => i.placed).length}/${instances.length}台`,
+			fraction: (0.1 * instances.filter((i) => i.placed).length) / Math.max(1, instances.length),
+		};
+	}
+}
+
+function* placeMachinesBands(grid: Grid, plan: ProductionPlan, instances: GInstance[], gapX = 3, gapY = 4, originX = 8, maxX = 68, startY = 7, bandOrder = 0): ProgressSteps<void> {
+	const loopKind = new Map<Recipe, number>();
+	for (const rp of plan.recipes) {
+		const loop = getPlantLoop(rp.recipe.producedItemId);
+		if (loop) {
+			loopKind.set(loop.seedRecipe, 0);
+			loopKind.set(loop.plantRecipe, 1);
+		}
+	}
+	interface Group {
+		recipe: Recipe;
+		stage: number;
+		items: GInstance[];
+		w: number;
+		h: number;
+		width: number;
+	}
+	const groups: Group[] = [];
+	for (const rp of plan.recipes) {
+		const items = instances.filter((i) => i.recipe === rp.recipe);
+		if (items.length === 0) continue;
+		const m = getMachine(rp.recipe.machineId);
+		groups.push({
+			recipe: rp.recipe,
+			stage: items[0]!.stage,
+			items,
+			w: m.w,
+			h: m.h,
+			width: items.length * (m.w + gapX) - gapX,
+		});
+	}
+	groups.sort((a, b) => {
+		const base = b.stage - a.stage || (loopKind.get(a.recipe) ?? 2) - (loopKind.get(b.recipe) ?? 2);
+		if (base !== 0) return base;
+		const ai = plan.recipes.findIndex((r) => r.recipe === a.recipe);
+		const bi = plan.recipes.findIndex((r) => r.recipe === b.recipe);
+		if (bandOrder === 1) return bi - ai;
+		if (bandOrder === 2) return b.width - a.width || ai - bi;
+		if (bandOrder === 3) return a.width - b.width || ai - bi;
+		return ai - bi;
+	});
+	let y = startY;
+	let band: Group[] = [];
+	let bandWidth = 0;
+	let bandHeight = 0;
+	const flush = function* (): ProgressSteps<void> {
+		if (band.length === 0) return;
+		let x = originX;
+		for (const group of band) {
+			for (const inst of group.items) {
+				if (grid.canPlaceMachine(x, y, group.w, group.h)) {
+					inst.x = x;
+					inst.y = y;
+					inst.rotation = 0;
+					inst.w = group.w;
+					inst.h = group.h;
+					inst.placed = true;
+					grid.setSolidRect(x, y, group.w, group.h);
+				}
+				x += group.w + gapX;
+				yield {
+					stage: "機械配置",
+					detail: `${instances.filter((i) => i.placed).length}/${instances.length}台`,
+					fraction: (0.1 * instances.filter((i) => i.placed).length) / Math.max(1, instances.length),
+				};
+			}
+			x += gapX;
+		}
+		y += bandHeight + gapY;
+		band = [];
+		bandWidth = 0;
+		bandHeight = 0;
+	};
+	for (const group of groups) {
+		// 帯に収まらない大きなグループは単独帯として行を折り返す
+		if (group.width > maxX - originX) {
+			yield* flush();
+			let x = originX;
+			let rowY = y;
+			for (const inst of group.items) {
+				if (x + group.w > maxX) {
+					x = originX;
+					rowY += group.h + gapY;
+				}
+				if (grid.canPlaceMachine(x, rowY, group.w, group.h)) {
+					inst.x = x;
+					inst.y = rowY;
+					inst.rotation = 0;
+					inst.w = group.w;
+					inst.h = group.h;
+					inst.placed = true;
+					grid.setSolidRect(x, rowY, group.w, group.h);
+				}
+				x += group.w + gapX;
+				yield {
+					stage: "機械配置",
+					detail: `${instances.filter((i) => i.placed).length}/${instances.length}台`,
+					fraction: (0.1 * instances.filter((i) => i.placed).length) / Math.max(1, instances.length),
+				};
+			}
+			y = rowY + group.h + gapY;
+			continue;
+		}
+		if (band.length > 0 && bandWidth + gapX + group.width > maxX - originX) yield* flush();
+		band.push(group);
+		bandWidth += (band.length > 1 ? gapX : 0) + group.width;
+		bandHeight = Math.max(bandHeight, group.h);
+	}
+	yield* flush();
+}
+
+/**
+ * 列配置: レシピ群を段の降順 (上流 -> 下流) に左から右へ列として並べ、
+ * 群内は縦に積む。機械は90度回転し入力が左・出力が右になるため、
+ * 段間リンクは列間のチャネルを通って横へ流れる。帯配置は段ごとに
+ * 横帯を作るため、深さの違う分岐 (源石系は浅く鉄系・植物系は深い) で
+ * 供給・段間リンクが帯を何段も縦断して長くなり、占有も膨らんだ。
+ * 列配置では分岐が横に並ぶため、リンクは隣接列間の短い横移動が中心になる。
+ * 群の積み高さが columnHeight を超える場合は副列へ折り返す。
+ */
+function* placeMachinesColumns(
+	grid: Grid,
+	plan: ProductionPlan,
+	instances: GInstance[],
+	columnHeight = 40,
+	gapX = 2,
+	gapY = 1,
+	originX = 8,
+	startY = 7,
+): ProgressSteps<void> {
+	const loopKind = new Map<Recipe, number>();
+	for (const rp of plan.recipes) {
+		const loop = getPlantLoop(rp.recipe.producedItemId);
+		if (loop) {
+			loopKind.set(loop.seedRecipe, 0);
+			loopKind.set(loop.plantRecipe, 1);
+		}
+	}
+	interface Group {
+		recipe: Recipe;
+		stage: number;
+		items: GInstance[];
+		w: number;
+		h: number;
+	}
+	const groups: Group[] = [];
+	for (const rp of plan.recipes) {
+		const items = instances.filter((i) => i.recipe === rp.recipe);
+		if (items.length === 0) continue;
+		const m = getMachine(rp.recipe.machineId);
+		const { w, h } = getRotatedDimensions(m.w, m.h, 90);
+		groups.push({ recipe: rp.recipe, stage: items[0]!.stage, items, w, h });
+	}
+	groups.sort((a, b) => {
+		const base = b.stage - a.stage || (loopKind.get(a.recipe) ?? 2) - (loopKind.get(b.recipe) ?? 2);
+		if (base !== 0) return base;
+		const ai = plan.recipes.findIndex((r) => r.recipe === a.recipe);
+		const bi = plan.recipes.findIndex((r) => r.recipe === b.recipe);
+		return ai - bi;
+	});
+	let x = originX;
+	for (const group of groups) {
+		const capacity = Math.max(1, Math.floor((columnHeight + gapY) / (group.h + gapY)));
+		const subCols = Math.ceil(group.items.length / capacity);
+		const perCol = Math.ceil(group.items.length / subCols);
+		for (let c = 0; c < subCols; c++) {
+			let y = startY;
+			for (const inst of group.items.slice(c * perCol, (c + 1) * perCol)) {
+				if (grid.canPlaceMachine(x, y, group.w, group.h)) {
+					inst.x = x;
+					inst.y = y;
+					inst.rotation = 90;
+					inst.w = group.w;
+					inst.h = group.h;
+					inst.placed = true;
+					grid.setSolidRect(x, y, group.w, group.h);
+				}
+				y += group.h + gapY;
+				yield {
+					stage: "機械配置",
+					detail: `${instances.filter((i) => i.placed).length}/${instances.length}台`,
+					fraction: (0.1 * instances.filter((i) => i.placed).length) / Math.max(1, instances.length),
+				};
+			}
+			x += group.w + gapX;
+		}
+	}
+}
+
+/**
+ * 行配置: 段の降順 (上流 -> 下流) に機械を横へ詰め、右端で折り返す。
+ * 帯配置はレシピ群を単位に帯を作るため、大きな群が帯を占有して高さが
+ * 膨らんだ。行配置は群をまたいで行を埋めるため、同じ台数でも行数が減る。
+ * 行間は配線チャネルとして gapY 行空ける。
+ */
+function* placeMachinesRows(
+	grid: Grid,
+	plan: ProductionPlan,
+	instances: GInstance[],
+	gapX = 2,
+	gapY = 4,
+	originX = 8,
+	maxX = 68,
+	startY = 7,
+	orderMode = 0,
+	subset?: GInstance[],
+): ProgressSteps<void> {
+	const loopKind = new Map<Recipe, number>();
+	// 植物ループの独立組番号。buildLinks の結線 (種スロットを採種機ごとに
+	// 交互に割り当て) では、採種機iが栽培機 i, i+採種機数, ... を養う。
+	// 配置も同じ組で並べないと、結線だけ直しても画面上は採種機の列と
+	// 栽培機の列が分かれたままで、独立ループに見えない (実測: 結線修正
+	// 前後で配置ハッシュが完全一致した)。
+	const loopGroup = new Map<GInstance, number>();
+	for (const rp of plan.recipes) {
+		const loop = getPlantLoop(rp.recipe.producedItemId);
+		if (loop) {
+			loopKind.set(loop.seedRecipe, 0);
+			loopKind.set(loop.plantRecipe, 1);
+			const seedCount = Math.max(1, instances.filter((i) => i.recipe === loop.seedRecipe).length);
+			for (const inst of instances) {
+				if (inst.recipe === loop.seedRecipe) loopGroup.set(inst, inst.index);
+				else if (inst.recipe === loop.plantRecipe) loopGroup.set(inst, inst.index % seedCount);
+			}
+		}
+	}
+	// orderMode 1: 原料を直接消費する機械を最上段に置く。供給点は上辺と
+	// 左辺にあるため、原料消費者が下段にあると供給ベルトが全行を縦断して
+	// チャネルを塞ぐ。段の深さだけでは浅い分岐 (源石系) が中段に来てしまう。
+	const produced = new Set(plan.recipes.map((rp) => rp.recipe.producedItemId));
+	const rawConsumer = (inst: GInstance): number =>
+		inst.recipe.ingredients.some((ing) => !produced.has(ing.itemId)) ? 0 : 1;
+	// orderMode 4: 生産者を最も下流の消費者 (段が小さい側) の直上へ寄せる。
+	// サンドリーフ粉末のように深さの違う消費者 (高密度源石=段1と
+	// 高密度青鉄=段3) を持つ素材は、最長路の段で置くと下流側への
+	// リンクが全行を縦断して失敗が集中した。入力側のリンクは本数が
+	// 少ないため、そちらを長くする方が全体では有利。
+	const consumerStage = new Map<ItemId, number>();
+	for (const rp of plan.recipes) {
+		const st = instances.find((i) => i.recipe === rp.recipe)?.stage ?? 0;
+		for (const ing of rp.recipe.ingredients) {
+			const cur = consumerStage.get(ing.itemId);
+			if (cur === undefined || st < cur) consumerStage.set(ing.itemId, st);
+		}
+	}
+	const effStage = (inst: GInstance): number => {
+		if (orderMode === 3 && rawConsumer(inst) === 0) return inst.stage + 1;
+		if (orderMode === 4) {
+			const cs = consumerStage.get(inst.recipe.producedItemId);
+			if (cs !== undefined) return Math.min(inst.stage, cs + 1);
+		}
+		return inst.stage;
+	};
+	const ordered = [...(subset ?? instances)].sort(
+		(a, b) =>
+			(orderMode === 1 ? rawConsumer(a) - rawConsumer(b) : 0) ||
+			effStage(b) - effStage(a) ||
+			(loopKind.has(a.recipe) ? 0 : 1) - (loopKind.has(b.recipe) ? 0 : 1) ||
+			(loopGroup.get(a) ?? 0) - (loopGroup.get(b) ?? 0) ||
+			(loopKind.get(a.recipe) ?? 2) - (loopKind.get(b.recipe) ?? 2) ||
+			instances.indexOf(a) - instances.indexOf(b),
+	);
+	let x = originX;
+	let y = startY;
+	let rowH = 0;
+	for (const inst of ordered) {
+		const m = getMachine(inst.recipe.machineId);
+		if (x + m.w > maxX && x > originX) {
+			x = originX;
+			y += rowH + gapY;
+			rowH = 0;
+		}
+		// 置けない場合は右へずらして空きを探し、行末なら次の行へ
+		let placedHere = false;
+		for (let guard = 0; guard < 200 && !placedHere; guard++) {
+			if (x + m.w > maxX && x > originX) {
+				x = originX;
+				y += rowH + gapY;
+				rowH = 0;
+				continue;
+			}
+			if (grid.canPlaceMachine(x, y, m.w, m.h)) {
+				inst.x = x;
+				inst.y = y;
+				inst.rotation = 0;
+				inst.w = m.w;
+				inst.h = m.h;
+				inst.placed = true;
+				grid.setSolidRect(x, y, m.w, m.h);
+				placedHere = true;
+			} else {
+				x += 1;
+			}
+		}
+		x += m.w + gapX;
+		rowH = Math.max(rowH, m.h);
+		yield {
+			stage: "機械配置",
+			detail: `${instances.filter((i) => i.placed).length}/${instances.length}台`,
+			fraction: (0.1 * instances.filter((i) => i.placed).length) / Math.max(1, instances.length),
+		};
+	}
+}
+
+/**
+ * モジュール配置: 機械をレシピごとに moduleCount 個のモジュールへ均等に
+ * 分け、各モジュールを縦スライス内に行配置する。大規模ラインを横幅
+ * いっぱいに広げると段間・供給リンクがモジュール境界を越えて交差し、
+ * チャネルが塞がる。モジュール内では小規模ラインと同じ局所構造になり、
+ * 生産者の距離割当ても自然にモジュール内へ閉じる。割り切れない
+ * レシピ (植物ループ等) の端数だけがモジュール間リンクになる。
+ */
+function* placeMachinesModules(
+	grid: Grid,
+	plan: ProductionPlan,
+	instances: GInstance[],
+	moduleCount = 3,
+	gapX = 2,
+	gapY = 4,
+	originX = 6,
+	maxX = 77,
+	startY = 7,
+	supplySpines = false,
+): ProgressSteps<void> {
+	const modules: GInstance[][] = Array.from({ length: moduleCount }, () => []);
+	const byRecipe = new Map<Recipe, GInstance[]>();
+	for (const inst of instances) {
+		const list = byRecipe.get(inst.recipe) ?? [];
+		list.push(inst);
+		byRecipe.set(inst.recipe, list);
+	}
+	for (const list of byRecipe.values()) {
+		list.forEach((inst, i) => modules[i % moduleCount]!.push(inst));
+	}
+	if (supplySpines && moduleCount === 3) {
+		// 境界列 (搬出口+ハブ+搬出口+チャネル) を除いた19列ずつ
+		for (let m = 0; m < 3; m++) {
+			const ox = [5, 32, 59][m]!;
+			yield* placeMachinesRows(grid, plan, instances, gapX, gapY, ox, ox + 19, startY, 4, modules[m]);
+		}
+		return;
+	}
+	if (supplySpines && moduleCount === 2) {
+		for (let m = 0; m < 2; m++) {
+			const ox = [5, 45][m]!;
+			yield* placeMachinesRows(grid, plan, instances, gapX, gapY, ox, ox + 32, startY, 4, modules[m]);
+		}
+		return;
+	}
+	const sliceW = Math.floor((maxX - originX) / moduleCount);
+	for (let m = 0; m < moduleCount; m++) {
+		const ox = originX + m * (sliceW + 1);
+		yield* placeMachinesRows(grid, plan, instances, gapX, gapY, ox, ox + sliceW, startY, 4, modules[m]);
+	}
+}
+
+function* placeMachines(grid: Grid, plan: ProductionPlan, instances: GInstance[], links: GLink[]): ProgressSteps<void> {
+	const placedCount = (): number => instances.filter((i) => i.placed).length;
+	const tick = (): { stage: string; detail: string; fraction: number } => ({
+		stage: "機械配置",
+		detail: `${placedCount()}/${instances.length}台`,
+		fraction: (0.1 * placedCount()) / Math.max(1, instances.length),
+	});
+	yield tick();
 	// 生産者 -> 消費者 の対応 (配置順と候補生成用)
 	const consumersOf = new Map<GInstance, GInstance[]>();
 	for (const l of links) {
@@ -689,25 +1199,29 @@ function placeMachines(grid: Grid, plan: ProductionPlan, instances: GInstance[],
 	 * リンクが多発した)。配置のたびに「生産者の出力前面セルから消費者の
 	 * 入力前面セルまで、空きセルだけでたどれる」ことを不変条件として
 	 * 守り、壊す候補は却下する。 */
-	const frontCellsOf = (inst: GInstance, side: "in" | "out"): string[] => {
+	// セルは数値インデックスで扱う (文字列キー生成と split が配置検査の
+	// 支配的コストだった。判定内容は従来と同一)。
+	const frontCellsOf = (inst: GInstance, side: "in" | "out"): number[] => {
 		const m = getMachine(inst.recipe.machineId);
 		const ports = side === "in" ? m.inputs : m.outputs;
-		return globalPorts(m.w, m.h, ports, inst.x, inst.y, inst.rotation).map((p) =>
-			key(p.x + DIR_DELTA[p.dir].dx, p.y + DIR_DELTA[p.dir].dy),
-		);
+		return globalPorts(m.w, m.h, ports, inst.x, inst.y, inst.rotation).map((p) => {
+			const fx = p.x + DIR_DELTA[p.dir].dx;
+			const fy = p.y + DIR_DELTA[p.dir].dy;
+			return grid.inBounds(fx, fy) ? fy * PLOT_WIDTH + fx : -1;
+		});
 	};
 	// 供給到達の目標: トランク列と上辺の帯 (供給点は上辺・左辺・核心にある)
-	const supplyTargets = new Set<string>();
+	const supplyTargets = new Set<number>();
 	for (const tx of TRUNK_COLS) {
-		for (let y = 0; y < PLOT_HEIGHT; y++) supplyTargets.add(key(tx, y));
+		for (let y = 0; y < PLOT_HEIGHT; y++) supplyTargets.add(y * PLOT_WIDTH + tx);
 	}
 	for (let x = 0; x < PLOT_WIDTH; x++) {
-		for (let y = 0; y <= 5; y++) supplyTargets.add(key(x, y));
+		for (let y = 0; y <= 5; y++) supplyTargets.add(y * PLOT_WIDTH + x);
 	}
 	// 搬入到達の目標: 搬入専用列と核心の前面行
-	const deliveryTargets = new Set<string>();
-	for (let y = 0; y < PLOT_HEIGHT; y++) deliveryTargets.add(key(DELIVERY_COL_X, y));
-	for (let x = CORE_X; x < PLOT_WIDTH; x++) deliveryTargets.add(key(x, CORE_FRONT_ROW_Y));
+	const deliveryTargets = new Set<number>();
+	for (let y = 0; y < PLOT_HEIGHT; y++) deliveryTargets.add(y * PLOT_WIDTH + grid.deliveryColX);
+	for (let x = grid.coreX; x < PLOT_WIDTH; x++) deliveryTargets.add(CORE_FRONT_ROW_Y * PLOT_WIDTH + x);
 
 	const stagePairs: { from: GInstance; to: GInstance }[] = [];
 	for (const l of links) {
@@ -745,33 +1259,37 @@ function placeMachines(grid: Grid, plan: ProductionPlan, instances: GInstance[],
 				}
 			}
 		}
-		const compOf = (k: string): number => {
-			const [cx, cy] = k.split(",").map(Number) as [number, number];
-			return label[cy * PLOT_WIDTH + cx]!;
-		};
-		const shares = (a: string[], b: string[] | ReadonlySet<string>): boolean => {
-			const bComps = new Set<number>();
-			for (const k of b) {
+		const compOf = (k: number): number => (k >= 0 ? label[k]! : -1);
+		const compsOf = (cells: Iterable<number>): Set<number> => {
+			const comps = new Set<number>();
+			for (const k of cells) {
 				const c = compOf(k);
-				if (c >= 0) bComps.add(c);
+				if (c >= 0) comps.add(c);
 			}
+			return comps;
+		};
+		const shares = (a: number[], bComps: ReadonlySet<number>): boolean => {
 			for (const k of a) {
 				const c = compOf(k);
 				if (c >= 0 && bComps.has(c)) return true;
 			}
 			return false;
 		};
+		// 目標集合の成分は検査1回につき1度だけ求める (従来は機械ごとに
+		// 目標全セルを走査し直していた)
+		const supplyComps = compsOf(supplyTargets);
+		const deliveryComps = compsOf(deliveryTargets);
 		for (const p of stagePairs) {
 			if (!p.from.placed || !p.to.placed) continue;
-			if (!shares(frontCellsOf(p.from, "out"), frontCellsOf(p.to, "in"))) return false;
+			if (!shares(frontCellsOf(p.from, "out"), compsOf(frontCellsOf(p.to, "in")))) return false;
 		}
 		for (const inst of instances) {
 			if (!inst.placed) continue;
 			if (inst.recipe.ingredients.some((ing) => isRawItem(ing.itemId))) {
-				if (!shares(frontCellsOf(inst, "in"), supplyTargets)) return false;
+				if (!shares(frontCellsOf(inst, "in"), supplyComps)) return false;
 			}
 			if (inst.stage === 0) {
-				if (!shares(frontCellsOf(inst, "out"), deliveryTargets)) return false;
+				if (!shares(frontCellsOf(inst, "out"), deliveryComps)) return false;
 			}
 		}
 		return true;
@@ -804,6 +1322,7 @@ function placeMachines(grid: Grid, plan: ProductionPlan, instances: GInstance[],
 		const y = PLOT_HEIGHT - 6;
 		let cursor = 6;
 		for (const inst of stage0) {
+			yield tick();
 			const m = getMachine(inst.recipe.machineId);
 			if (grid.canPlaceMachine(cursor, y, m.w, m.h)) {
 				commit(inst, cursor, y, 0);
@@ -918,6 +1437,7 @@ function placeMachines(grid: Grid, plan: ProductionPlan, instances: GInstance[],
 		};
 		group.sort((a, b) => anchorX(a) - anchorX(b) || instances.indexOf(a) - instances.indexOf(b));
 		for (const inst of group) {
+			yield tick();
 			const m = getMachine(inst.recipe.machineId);
 			const consumers = [...new Set((consumersOf.get(inst) ?? []).filter((c) => c.placed))];
 			interface Cand {
@@ -993,6 +1513,7 @@ function placeMachines(grid: Grid, plan: ProductionPlan, instances: GInstance[],
 			// スコア順に、接続性を壊さない最初の候補を採用する
 			let placedOk = false;
 			for (const cand of cands.slice(0, 24)) {
+				yield tick();
 				if (commitChecked(inst, cand.x, cand.y, cand.rotation)) {
 					placedOk = true;
 					break;
@@ -1003,6 +1524,7 @@ function placeMachines(grid: Grid, plan: ProductionPlan, instances: GInstance[],
 			let done = false;
 			let checks = 0;
 			for (let y = 5; y < PLOT_HEIGHT && !done && checks < 160; y++) {
+				yield tick();
 				for (let x = 0; x < PLOT_WIDTH && !done && checks < 160; x++) {
 					if (grid.canPlaceMachine(x, y, m.w, m.h) && !coversProtected(x, y, m.w, m.h)) {
 						checks++;
@@ -1122,6 +1644,16 @@ interface RouteContext {
 	softRect: { x0: number; y0: number; x1: number; y1: number } | null;
 	/** 供給チャネル (トランク列 + 全機械の入力ポート前面セル) */
 	channelCells: Set<string>;
+	trunkCols: ReadonlySet<number>;
+	routeOrder?: "supply-first" | "stage-first" | "short-first" | "modules" | "long-first";
+	/** 交渉型配線の混雑コスト (セルキー -> 追加コスト) */
+	cellPenalty?: Map<string, number> | null;
+	/** 全体デッドライン (activeNow 基準)。超えたら救済系を打ち切る */
+	deadlineAt?: number;
+}
+
+function overCtxDeadline(ctx: RouteContext): boolean {
+	return ctx.deadlineAt !== undefined && activeNow() > ctx.deadlineAt;
 }
 
 function instPortKey(inst: GInstance, side: "in" | "out", p: GPort): string {
@@ -1192,6 +1724,32 @@ function designatePort(ctx: RouteContext, links: GLink[], link: GLink, side: "ou
 		};
 	});
 	items.sort((a, b) => a.target - b.target || a.ord - b.ord);
+	// 端数フロー (.5未満) の兄弟リンクは、単調対応で別ポートへ散らすと
+	// ポート容量が断片化し、他素材の .5 リンクが入るポートが無くなる。
+	// 合計がポート容量に収まる分は同じポートへ詰める。
+	if (siblings.some((l) => l.flow < BELT_RATE - 1e-9)) {
+		const committedSibling = items.find((it) => it.fixed !== null && it.link !== link);
+		if (committedSibling) {
+			const p = sortedPorts[committedSibling.fixed!]!;
+			if (portCapacityOk(ctx, instPortKey(self, side, p), link.flow)) return p;
+		}
+		let portIdx = 0;
+		let packed = 0;
+		for (const it of items) {
+			while (
+				portIdx < sortedPorts.length &&
+				(packed + it.link.flow > BELT_RATE + 1e-9 ||
+					!portCapacityOk(ctx, instPortKey(self, side, sortedPorts[portIdx]!), it.link.flow))
+			) {
+				portIdx++;
+				packed = 0;
+			}
+			if (portIdx >= sortedPorts.length) return null;
+			if (it.link === link) return sortedPorts[portIdx]!;
+			packed += it.link.flow;
+		}
+		return null;
+	}
 	const portCoords = sortedPorts.map(portAxisCoord);
 	const blocked = new Set<number>();
 	for (const it of items) if (it.fixed !== null) blocked.add(it.fixed);
@@ -1289,12 +1847,12 @@ function enumeratePairs(ctx: RouteContext, link: GLink): Pair[] {
  * ペナルティの変種も候補にし、物理コスト (セル数 + ブリッジ換算) で
  * 比較する。外周回りは実際に短い/必要な場合にだけ選ばれる。
  */
-function findRouteForLink(
+function* findRouteForLink(
 	ctx: RouteContext,
 	links: GLink[],
 	link: GLink,
 	maxCost: number,
-): { res: RouteResult; pair: Pair } | null {
+): ProgressSteps<{ res: RouteResult; pair: Pair } | null> {
 	const grid = ctx.grid;
 	const pairs = enumeratePairs(ctx, link);
 	if (pairs.length === 0) return null;
@@ -1341,12 +1899,13 @@ function findRouteForLink(
 	// ポートペアは全て試す (上限48): 近いペアがポート容量で埋まって
 	// いても、遠いペアなら引けることがある。16で打ち切ると高密度時に
 	// 「経路はあるのに引けない」が頻発した (実測)。
+	pairs.sort((a, b) => a.dist + penaltyOf(a) - (b.dist + penaltyOf(b)));
 	for (const pair of pairs.slice(0, 48)) {
 		for (const outside of outsideVariants) {
 			candidates.push({ value: { pair, outside }, lowerBound: pair.dist + penaltyOf(pair), penalty: penaltyOf(pair) });
 		}
 	}
-	const best = selectBestRoute<Cand, RouteResult>(
+	const best = yield* selectBestRouteSteps<Cand, RouteResult>(
 		candidates,
 		(c) => {
 			const { pair, outside } = c.value;
@@ -1360,6 +1919,8 @@ function findRouteForLink(
 				trunkPenalty,
 				supplyChannel: link.kind === "supply",
 				channelCells: ctx.channelCells,
+				trunkCols: ctx.trunkCols,
+				cellPenalty: ctx.cellPenalty ?? null,
 			});
 		},
 		{
@@ -1371,6 +1932,10 @@ function findRouteForLink(
 			// 器であって、選択の物差しではない — 搬入と同じ原則。
 			// 同点時は経路コスト (回廊に収まる方) で決める。
 			earlyExit: isDelivery ? false : true,
+			// 成功後の改善探索は最初の成功から2件まで。最初の成功は
+			// 大抵1件目で得られ、成功後の探索が評価回数の大半を占める
+			// ため、ここを縛ると速度が戻る。成功前の候補は削らない。
+			improveEvals: 2,
 			score: (res, c) => res.cells.length + (BRIDGE_COST + BRIDGE_SELECT_EXTRA) * res.conversions.length + (c.penalty ?? 0),
 			tieBreak: (res) => {
 				if (!isDelivery) return res.cost;
@@ -1389,9 +1954,9 @@ function findRouteForLink(
 }
 
 /** 1リンクの配線を試す。成功したら true */
-function tryRouteLink(ctx: RouteContext, links: GLink[], link: GLink, maxCost: number): boolean {
+function* tryRouteLink(ctx: RouteContext, links: GLink[], link: GLink, maxCost: number): ProgressSteps<boolean> {
 	if (link.cells) return true;
-	const found = findRouteForLink(ctx, links, link, maxCost);
+	const found = yield* findRouteForLink(ctx, links, link, maxCost);
 	if (!found) return false;
 	commitPath(ctx.grid, link, found.res, found.pair.from, found.pair.to);
 	link.fromKey = found.pair.fromKey;
@@ -1412,31 +1977,34 @@ function releaseLink(ctx: RouteContext, link: GLink): void {
 	link.toKey = null;
 }
 
-/** 供給点の割り当て: 消費者の実位置に最も近い、アイテムが合う供給点を選ぶ */
+/** 供給点の割り当て: 全リンク×供給点の距離順に貪欲に割り当てる */
 function assignSources(ctx: RouteContext, links: GLink[]): void {
 	const supplies = links.filter((l) => l.kind === "supply" && l.to);
-	// 消費者の位置順 (上流=段の深い順ではなく、座標順) に割り当てると、
-	// スパイン上の供給点と機械の並びが対応して交差が減る
-	supplies.sort((a, b) => a.to!.y - b.to!.y || a.to!.x - b.to!.x);
+	// 消費者を順に処理すると、先に処理した消費者が近い供給点を独占し、
+	// 後続の消費者が遠い供給点しか残らない。全ペアを距離順に並べて
+	// 近い組から確定させることで、全体の供給距離と交差を抑える。
+	// 前面セルが区画外・搬入専用列にある供給点 (核心右面など) は
+	// 物理的にベルトを出せないため割り当て対象から外す。
+	const usable = ctx.infra.sources.filter((s) => {
+		const fx = s.port.x + DIR_DELTA[s.port.dir].dx;
+		const fy = s.port.y + DIR_DELTA[s.port.dir].dy;
+		return fx >= 0 && fx < PLOT_WIDTH && fy >= 0 && fy < PLOT_HEIGHT && fx !== ctx.grid.deliveryColX;
+	});
+	const pairs: { link: GLink; source: SourcePort; dist: number }[] = [];
 	for (const link of supplies) {
-		let best: SourcePort | null = null;
-		let bestDist = Infinity;
-		for (const s of ctx.infra.sources) {
-			if (s.item !== null && s.item !== link.item) continue;
-			if (s.remaining < link.flow - 1e-9) continue;
-			const d = Math.abs(s.port.x - link.to!.x) + Math.abs(s.port.y - link.to!.y);
-			if (d < bestDist) {
-				bestDist = d;
-				best = s;
-			}
+		for (const source of usable) {
+			const dist = Math.abs(source.port.x - link.to!.x) + Math.abs(source.port.y - link.to!.y);
+			pairs.push({ link, source, dist });
 		}
-		if (best) {
-			best.item = link.item;
-			// 割り当てた時点で残量を予約する。予約しないと同じ供給点が
-			// 複数リンクに重ねて割り当てられ、2本目以降が必ず失敗する。
-			best.remaining -= link.flow;
-			link.source = best;
-		}
+	}
+	pairs.sort((a, b) => a.dist - b.dist || a.link.id - b.link.id);
+	for (const { link, source } of pairs) {
+		if (link.source) continue;
+		if (source.item !== null && source.item !== link.item) continue;
+		if (source.remaining < link.flow - 1e-9) continue;
+		source.item = link.item;
+		source.remaining -= link.flow;
+		link.source = source;
 	}
 }
 
@@ -1533,25 +2101,76 @@ function restoreRoutes(ctx: RouteContext, snap: RouteSnapshot): void {
 }
 
 /** 1パス分の配線 (失敗したリンクを優先し、種類順 -> 距離順) */
-function routePass(ctx: RouteContext, links: GLink[], failedFirst: ReadonlySet<GLink>, maxCost: number): void {
-	const kindRank = (l: GLink): number => (l.kind === "supply" ? 0 : l.kind === "stage" ? 1 : l.kind === "delivery" ? 2 : 3);
+/** 配線1パス。リンク1本ごとに進捗を yield する (fraction はパス内の割合) */
+function* routePass(ctx: RouteContext, links: GLink[], failedFirst: ReadonlySet<GLink>, maxCost: number, round = 0): ProgressSteps<void> {
+	// 再試行ラウンドごとに順序を変える。同じ順序で引き直すと同じ衝突を
+	// 再生産するだけなので、距離の昇順/降順、種類の優先反転、決定的な
+	// 疑似ランダム順を回して、別の配線の組み合わせを探す。
+	const hash = (l: GLink): number => {
+		let h = (links.indexOf(l) + 1) * 2654435761 + round * 40503;
+		h ^= h >> 13;
+		h = (h * 1274126177) >>> 0;
+		return h;
+	};
+	const kindRank = (l: GLink): number =>
+		ctx.routeOrder === "stage-first"
+			? l.kind === "stage"
+				? 0
+				: l.kind === "supply"
+					? 1
+					: l.kind === "delivery"
+						? 2
+						: 3
+			: ctx.routeOrder === "short-first"
+				? 0
+				: l.kind === "supply"
+					? 0
+					: l.kind === "stage"
+						? 1
+						: l.kind === "delivery"
+							? 2
+							: 3;
 	const anchorDist = (l: GLink): number => {
 		if (l.from && l.to) return Math.abs(l.from.x - l.to.x) + Math.abs(l.from.y - l.to.y);
+		if (l.source && l.to) return Math.abs(l.source.port.x - l.to.x) + Math.abs(l.source.port.y - l.to.y);
+		if (l.from) return Math.abs(ctx.grid.coreX - l.from.x) + Math.abs(CORE_Y - l.from.y);
 		return 0;
+	};
+	const sliceOf = (l: GLink): number => {
+		const x = l.to?.x ?? l.from?.x ?? 0;
+		return Math.max(0, Math.floor((x - 6) / 24));
 	};
 	const ordered = [...links].sort((a, b) => {
 		const fa = failedFirst.has(a) ? 0 : 1;
 		const fb = failedFirst.has(b) ? 0 : 1;
 		if (fa !== fb) return fa - fb;
+		if (ctx.routeOrder === "long-first" && round === 0) {
+			return anchorDist(b) - anchorDist(a);
+		}
+		if (ctx.routeOrder === "modules" && round === 0) {
+			const sa = sliceOf(a);
+			const sb = sliceOf(b);
+			if (sa !== sb) return sa - sb;
+			return anchorDist(a) - anchorDist(b);
+		}
+		if (round % 4 === 3) return hash(a) - hash(b);
 		const ka = kindRank(a);
 		const kb = kindRank(b);
-		if (ka !== kb) return ka - kb;
+		if (ka !== kb) return round % 4 === 2 ? kb - ka : ka - kb;
 		// 供給は近い順、段間は短い順 (回廊が狭く最も制約の強いものを先に)
-		return anchorDist(a) - anchorDist(b);
+		return round % 4 === 1 ? anchorDist(b) - anchorDist(a) : anchorDist(a) - anchorDist(b);
 	});
+	let routedIndex = 0;
 	for (const l of ordered) {
+		if (overCtxDeadline(ctx)) break;
+		routedIndex++;
+		yield { stage: "配線", detail: `${routedIndex}/${ordered.length}本`, fraction: routedIndex / Math.max(1, ordered.length) };
 		const mc = l.kind === "supply" || l.kind === "surplus" ? maxCost * 2 : l.kind === "delivery" ? maxCost * 3 : maxCost;
-		tryRouteLink(ctx, links, l, mc);
+		yield* mapSteps(tryRouteLink(ctx, links, l, mc), () => ({
+			stage: "配線",
+			detail: `${routedIndex}/${ordered.length}本`,
+			fraction: routedIndex / Math.max(1, ordered.length),
+		}));
 	}
 }
 
@@ -1563,13 +2182,122 @@ function routePass(ctx: RouteContext, links: GLink[], failedFirst: ReadonlySet<G
  * 失敗リンクの9割近くがこの競合だった)。失敗リンクを次ラウンドで
  * 最優先にし、全ラウンド中の最良 (失敗数最小) を保持する。
  */
-function routeAll(ctx: RouteContext, links: GLink[], maxCost = 220): void {
-	routePass(ctx, links, new Set(), maxCost);
+/**
+ * 全リンクの配線 (第2フェーズ)。fraction は大規模ビルド全体に対する
+ * 配分 (配線は 0.1〜0.3) の中で、初回パス・再試行ラウンド・リップアップ
+ * の順に進む。失敗が無ければ再試行分を飛ばして次段階へ進む。
+ */
+/** 配線フェーズ (初回パスを除く再試行・局所引き直し) の計算時間上限 (ms) */
+const ROUTE_RETRY_BUDGET_MS = 30_000;
+
+/**
+ * 交渉型配線: 失敗リンクについて、既存ベルトも高コストで通れる緩和
+ * 探索で「通したい経路」を求め、その経路上にある衝突リンクだけを剥がす。
+ * 失敗リンクを通した後、剥がした側は失敗リンクのセルに混雑コストを
+ * 掛けて引き直す。回廊全体を剥がす局所引き直しより衝突相手が少なく、
+ * 混雑コストが同じ衝突の再生産を防ぐ。
+ */
+function* negotiatedRoute(ctx: RouteContext, links: GLink[], f: GLink, maxCost: number, penalty: Map<string, number>): ProgressSteps<boolean> {
+	yield { stage: "配線", detail: "交渉型配線" };
+	const pairs = enumeratePairs(ctx, f)
+		.filter((p) => portCapacityOk(ctx, p.fromKey, f.flow) && portCapacityOk(ctx, p.toKey, f.flow))
+		.sort((a, b) => a.dist - b.dist)
+		.slice(0, 12);
+	let bestPath: RouteResult | null = null;
+	for (const pair of pairs) {
+		const res = routePorts(ctx.grid, pair.from, pair.to, {
+			maxCost: maxCost * 2,
+			delivery: f.kind === "delivery",
+			softRect: ctx.softRect,
+			outsidePenalty: 0.15,
+			supplyChannel: f.kind === "supply",
+			channelCells: ctx.channelCells,
+			trunkCols: ctx.trunkCols,
+			cellPenalty: penalty,
+			relaxed: true,
+		});
+		if (res && (!bestPath || res.cost < bestPath.cost)) bestPath = res;
+	}
+	if (!bestPath) return false;
+	const blockerIds = new Set<number>();
+	for (const c of bestPath.cells) {
+		const k = key(c.x, c.y);
+		const belt = ctx.grid.belts.get(k);
+		if (belt && belt.link !== f.id) blockerIds.add(belt.link);
+		const bridge = ctx.grid.bridges.get(k);
+		if (bridge) {
+			if (bridge.vLink !== f.id) blockerIds.add(bridge.vLink);
+			if (bridge.hLink !== f.id) blockerIds.add(bridge.hLink);
+		}
+	}
+	const blockers = links.filter((l) => blockerIds.has(l.id) && l.cells);
+	if (blockers.length === 0 || blockers.length > 24) return false;
+	const before = snapshotRoutes(ctx, links);
+	for (const b of blockers) releaseLink(ctx, b);
+	if (!(yield* tryRouteLink(ctx, links, f, maxCost * 2))) {
+		restoreRoutes(ctx, before);
+		return false;
+	}
+	for (const c of f.cells ?? []) {
+		const k = key(c.x, c.y);
+		penalty.set(k, (penalty.get(k) ?? 0) + 4);
+	}
+	ctx.cellPenalty = penalty;
+	const ordered = [...blockers].sort((a, b) => (a.cells?.length ?? 0) - (b.cells?.length ?? 0));
+	let allOk = true;
+	for (const b of ordered) {
+		if (!(yield* tryRouteLink(ctx, links, b, maxCost * 2))) {
+			allOk = false;
+			break;
+		}
+	}
+	ctx.cellPenalty = null;
+	if (!allOk) {
+		restoreRoutes(ctx, before);
+		return false;
+	}
+	return true;
+}
+
+function* routeAll(ctx: RouteContext, links: GLink[], maxCost = 220, retryBudgetMs = ROUTE_RETRY_BUDGET_MS): ProgressSteps<void> {
+	let startedAt = activeNow();
+	yield* mapSteps(routePass(ctx, links, new Set(), maxCost), (p) => ({
+		stage: "配線",
+		detail: p.detail,
+		fraction: 0.1 + 0.12 * (p.fraction ?? 0),
+	}));
+	// 再試行予算は初回パス終了後から数える。初回配線が遅い環境
+	// (スマホ等) で再試行が丸ごと消え、未完成化するのを防ぐ。
+	startedAt = activeNow();
+	// まず交渉型配線で衝突相手だけを動かす。全剥がし再試行より速く、
+	// 初回配線の良い部分を壊さない。
+	const earlyPenalty = new Map<string, number>();
+	for (let round = 0; round < 24 && !overCtxDeadline(ctx); round++) {
+		if (activeNow() - startedAt > retryBudgetMs) break;
+		const failedLinks = links.filter((l) => !l.cells);
+		if (failedLinks.length === 0) break;
+		let progressed = false;
+		for (const f of failedLinks) {
+			yield {
+				stage: "配線",
+				detail: `交渉型配線${round + 1}/最大24回・未配線 ${failedLinks.length}本`,
+				fraction: 0.23,
+			};
+			if (yield* negotiatedRoute(ctx, links, f, maxCost, earlyPenalty)) progressed = true;
+		}
+		if (!progressed) break;
+	}
 	let best = snapshotRoutes(ctx, links);
-	for (let round = 0; round < 5 && best.failures > 0; round++) {
+	const maxRounds = 60;
+	for (let round = 0; round < maxRounds && best.failures > 0 && !overCtxDeadline(ctx); round++) {
+		if (activeNow() - startedAt > retryBudgetMs) break;
 		const failed = new Set(links.filter((l) => !l.cells));
 		clearAllRoutes(ctx, links);
-		routePass(ctx, links, failed, maxCost);
+		yield* mapSteps(routePass(ctx, links, failed, maxCost, round + 1), (p) => ({
+			stage: "配線",
+			detail: `配線再試行${round + 1}/最大${maxRounds}回・${p.detail ?? ""}・未配線 ${best.failures}本`,
+			fraction: 0.22 + 0.06 * ((round + (p.fraction ?? 0)) / 5),
+		}));
 		const snap = snapshotRoutes(ctx, links);
 		if (snap.failures < best.failures || (snap.failures === best.failures && snap.totalCells < best.totalCells)) {
 			best = snap;
@@ -1585,14 +2313,49 @@ function routeAll(ctx: RouteContext, links: GLink[], maxCost = 220): void {
 	// 局所リップアップ: 失敗リンクの回廊を塞いでいる配線だけを剥がし、
 	// 失敗リンクを先に通してから剥がした側を引き直す。全剥がしの反復が
 	// 同じ衝突を再生産する場合でも、衝突相手を直接動かせる。
-	for (let round = 0; round < 3; round++) {
+	for (let round = 0; round < 8 && !overCtxDeadline(ctx); round++) {
+		if (activeNow() - startedAt > retryBudgetMs) break;
 		let progressed = false;
-		for (const f of links.filter((l) => !l.cells)) {
-			if (ripUpForLink(ctx, links, f, maxCost)) progressed = true;
+		const failedLinks = links.filter((l) => !l.cells);
+		let ripIndex = 0;
+		for (const f of failedLinks) {
+			ripIndex++;
+			yield {
+				stage: "配線",
+				detail: `局所引き直し${round + 1}/最大8回・${ripIndex}/${failedLinks.length}本`,
+				fraction: 0.28 + 0.02 * ((round + ripIndex / Math.max(1, failedLinks.length)) / 3),
+			};
+			const ripTick = (): { stage: string; detail: string; fraction: number } => ({
+				stage: "配線",
+				detail: `局所引き直し${round + 1}/最大8回・${ripIndex}/${failedLinks.length}本`,
+				fraction: 0.28 + 0.02 * ((round + ripIndex / Math.max(1, failedLinks.length)) / 3),
+			});
+			if (yield* mapSteps(ripUpForLink(ctx, links, f, maxCost), ripTick)) progressed = true;
+		}
+		if (!progressed) break;
+	}
+	// 交渉型配線: 混雑コストを累積しながら、失敗リンクの経路上の
+	// 衝突相手だけを動かす。
+	const penalty = new Map<string, number>();
+	for (let round = 0; round < 24 && !overCtxDeadline(ctx); round++) {
+		if (activeNow() - startedAt > retryBudgetMs) break;
+		const failedLinks = links.filter((l) => !l.cells);
+		if (failedLinks.length === 0) break;
+		let progressed = false;
+		for (const f of failedLinks) {
+			yield {
+				stage: "配線",
+				detail: `交渉型配線${round + 1}/最大24回・未配線 ${failedLinks.length}本`,
+				fraction: 0.29,
+			};
+			if (yield* negotiatedRoute(ctx, links, f, maxCost, penalty)) progressed = true;
 		}
 		if (!progressed) break;
 	}
 }
+
+/** 生産者再割当てのプローブ数上限。組合せの試行回数を bound し、病的な規模での暴走を抑える */
+const REASSIGN_MAX_PROBES = 128;
 
 /**
  * 配置完了後の生産者再割当て (未配線の段間リンクのみ)。
@@ -1604,7 +2367,8 @@ function routeAll(ctx: RouteContext, links: GLink[], maxCost = 220): void {
  * どちらか一方が未配線の組だけを対象にし、交換後に両方引けなければ
  * 全体を元に戻す。
  */
-function reassignProducers(ctx: RouteContext, links: GLink[], maxCost: number): void {
+/** 生産者再割当て。プローブの区切りで進捗を yield する (配分 0.3〜0.38) */
+function* reassignProducers(ctx: RouteContext, links: GLink[], maxCost: number): ProgressSteps<void> {
 	const stageLinks = links.filter((l) => l.kind === "stage" && l.from && l.to && l.from.placed && l.to.placed);
 	if (stageLinks.length < 2) return;
 	/** 2機械の前面セル間マンハッタン距離の最小値 (プローブの事前絞り込み用) */
@@ -1616,12 +2380,18 @@ function reassignProducers(ctx: RouteContext, links: GLink[], maxCost: number): 
 		return best;
 	};
 	let probes = 0;
+	const startedAt = activeNow();
+	const tick = (): { stage: string; detail: string; fraction: number } => ({
+		stage: "生産者再割当て",
+		detail: `プローブ ${probes}/最大${REASSIGN_MAX_PROBES}回`,
+		fraction: 0.3 + 0.08 * Math.min(1, probes / REASSIGN_MAX_PROBES),
+	});
 	/** 生産者を仮に差し替えたリンクの実ルーティングコスト (引けなければ Infinity)。コミットしない */
-	const probeCost = (producer: GInstance, link: GLink): number => {
+	const probeCost = function* (producer: GInstance, link: GLink): ProgressSteps<number> {
 		probes++;
 		const old = link.from;
 		link.from = producer;
-		const found = findRouteForLink(ctx, links, link, maxCost);
+		const found = yield* mapSteps(findRouteForLink(ctx, links, link, maxCost), tick);
 		link.from = old;
 		return found ? found.res.cost : Infinity;
 	};
@@ -1630,8 +2400,9 @@ function reassignProducers(ctx: RouteContext, links: GLink[], maxCost: number): 
 	while (improved && guard++ < 8) {
 		improved = false;
 		for (const link of stageLinks) {
+			yield tick();
 			if (link.cells) continue; // 未配線のリンクが起点
-			if (probes > 400) return;
+			if (probes > REASSIGN_MAX_PROBES || activeNow() - startedAt > 20_000 || overCtxDeadline(ctx)) return;
 			const cur = link.from!;
 			// 候補は同レシピの別個体が生産者の段間リンクだけ。幾何が
 			// 明らかに遠い候補はプローブするまでもなく対象外にする
@@ -1644,7 +2415,8 @@ function reassignProducers(ctx: RouteContext, links: GLink[], maxCost: number): 
 					frontGap(other.from!, link.to!) < frontGap(cur, link.to!),
 			);
 			for (const other of cands) {
-				if (probes > 400) return;
+				yield tick();
+				if (probes > REASSIGN_MAX_PROBES || activeNow() - startedAt > 20_000 || overCtxDeadline(ctx)) return;
 				const otherProducer = other.from!;
 				// 両リンクを剥がした状態で、現状の組合せと交換後の組合せの
 				// 合計コストをプローブする (剥がさずに測ると、配線済みの
@@ -1652,13 +2424,13 @@ function reassignProducers(ctx: RouteContext, links: GLink[], maxCost: number): 
 				const before = snapshotRoutes(ctx, links);
 				releaseLink(ctx, link);
 				releaseLink(ctx, other);
-				const curTotal = probeCost(cur, link) + probeCost(otherProducer, other);
-				const swappedTotal = probeCost(otherProducer, link) + probeCost(cur, other);
+				const curTotal = (yield* probeCost(cur, link)) + (yield* probeCost(otherProducer, other));
+					const swappedTotal = (yield* probeCost(otherProducer, link)) + (yield* probeCost(cur, other));
 				if (swappedTotal < curTotal - 1e-9) {
 					link.from = otherProducer;
 					other.from = cur;
-					const okA = tryRouteLink(ctx, links, link, maxCost);
-					const okB = tryRouteLink(ctx, links, other, maxCost);
+					const okA = yield* mapSteps(tryRouteLink(ctx, links, link, maxCost), tick);
+						const okB = yield* mapSteps(tryRouteLink(ctx, links, other, maxCost), tick);
 					if (okA && okB) {
 						improved = true;
 						break;
@@ -1676,7 +2448,7 @@ function reassignProducers(ctx: RouteContext, links: GLink[], maxCost: number): 
 }
 
 /** 失敗リンク1本のための局所リップアップ。成功したら true */
-function ripUpForLink(ctx: RouteContext, links: GLink[], f: GLink, maxCost: number): boolean {
+function* ripUpForLink(ctx: RouteContext, links: GLink[], f: GLink, maxCost: number): ProgressSteps<boolean> {
 	// 回廊: 始点・終点の前面セルの外接 (+1)
 	const pts: { x: number; y: number }[] = [];
 	const pushFronts = (inst: GInstance, side: "in" | "out"): void => {
@@ -1700,18 +2472,18 @@ function ripUpForLink(ctx: RouteContext, links: GLink[], f: GLink, maxCost: numb
 	const blockers = links.filter(
 		(l) => l !== f && l.cells && l.cells.some((c) => c.x >= x0 && c.x <= x1 && c.y >= y0 && c.y <= y1),
 	);
-	if (blockers.length === 0 || blockers.length > 5) return false;
+	if (blockers.length === 0 || blockers.length > 120) return false;
 	// 巻き戻しは全体スナップショットで正確に行う (ブリッジの相互交差が
 	// あると、経路単位の再コミットは相手軸のベルトが無い状態に当たる)
 	const before = snapshotRoutes(ctx, links);
 	for (const b of blockers) releaseLink(ctx, b);
-	if (!tryRouteLink(ctx, links, f, maxCost * 2)) {
+	if (!(yield* tryRouteLink(ctx, links, f, maxCost * 2))) {
 		restoreRoutes(ctx, before);
 		return false;
 	}
 	// 剥がした側を引き直す。全て戻れば成功、戻らなければ全体を元に戻す
 	for (const b of blockers) {
-		if (!tryRouteLink(ctx, links, b, maxCost * 2)) {
+		if (!(yield* tryRouteLink(ctx, links, b, maxCost * 2))) {
 			restoreRoutes(ctx, before);
 			return false;
 		}
@@ -1729,9 +2501,25 @@ function ripUpForLink(ctx: RouteContext, links: GLink[], f: GLink, maxCost: numb
  * 改善した場合だけ採用する。コスト = 未配線リンク x 100000 + ベルト
  * セル数 + ブリッジ x 4 + 機械外接面積 x 0.25。
  */
-function improveLayout(ctx: RouteContext, instances: GInstance[], links: GLink[], budgetMs: number): void {
+/**
+ * 局所改良 (第3フェーズ)。移動試行1件ごとに進捗を yield する
+ * (配分 0.38〜0.85、割合は時間予算に対する計算時間の経過比)。
+ * 予算は画面へ譲っていた時間を除いた計算時間で数えるため、分割実行
+ * しても試行回数は同期実行とほぼ同じになる。
+ */
+function* improveLayout(ctx: RouteContext, instances: GInstance[], links: GLink[], budgetMs: number, seed = 0): ProgressSteps<void> {
 	const grid = ctx.grid;
-	const startedAt = Date.now();
+	const startedAt = activeNow();
+	let evaluated = 0;
+	const withinBudget = (): boolean => activeNow() - startedAt < budgetMs;
+	const tick = (): { stage: string; detail: string; fraction: number } => {
+		const elapsedMs = activeNow() - startedAt;
+		return {
+			stage: "局所改良",
+			detail: `計算時間 ${(elapsedMs / 1000).toFixed(1)}/${(budgetMs / 1000).toFixed(0)}秒・移動評価${evaluated}回`,
+			fraction: 0.38 + 0.47 * Math.min(1, elapsedMs / Math.max(1, budgetMs)),
+		};
+	};
 	const machineBBoxArea = (): number => {
 		let x0 = Infinity;
 		let y0 = Infinity;
@@ -1748,33 +2536,202 @@ function improveLayout(ctx: RouteContext, instances: GInstance[], links: GLink[]
 	};
 	const beltCellsTotal = (): number => links.reduce((s, l) => s + (l.cells ? l.cells.length : 0), 0);
 	const unroutedTotal = (): number => links.filter((l) => !l.cells && (l.from?.placed ?? true) && (l.to?.placed ?? true)).length;
-	const totalCost = (): number => unroutedTotal() * 100000 + beltCellsTotal() + grid.bridges.size * 4 + machineBBoxArea() * 0.25;
+	// 送電リスク: 半径内に空き2x2が無い機械は、配線後に電柱を置けず
+	// 未完成になる。未配線が解消した段階でコストに含め、空きを残す
+	// 移動を優遇する (未配線がある間は配線解消を優先)。
+	const powerRisk = (): number => {
+		// 空き2x2の左上位置を積分画像にし、機械ごとの探索範囲に1つでも
+		// あるかをO(1)で判定する (移動評価ごとに全機械×全位置を走査すると
+		// 局所改良の予算の大半がここに消えていた)。
+		const W = PLOT_WIDTH;
+		const H = PLOT_HEIGHT;
+		const prefix = new Int32Array((W + 1) * (H + 1));
+		for (let y = 0; y < H - 1; y++) {
+			let rowSum = 0;
+			for (let x = 0; x < W - 1; x++) {
+				const free2 =
+					grid.at(x, y) === CELL_FREE &&
+					grid.at(x + 1, y) === CELL_FREE &&
+					grid.at(x, y + 1) === CELL_FREE &&
+					grid.at(x + 1, y + 1) === CELL_FREE
+						? 1
+						: 0;
+				rowSum += free2;
+				prefix[(y + 1) * (W + 1) + x + 1] = prefix[y * (W + 1) + x + 1]! + rowSum;
+			}
+		}
+		const rectSum = (x0: number, y0: number, x1: number, y1: number): number => {
+			x0 = Math.max(0, x0);
+			y0 = Math.max(0, y0);
+			x1 = Math.min(W - 2, x1);
+			y1 = Math.min(H - 2, y1);
+			if (x1 < x0 || y1 < y0) return 0;
+			return (
+				prefix[(y1 + 1) * (W + 1) + x1 + 1]! -
+				prefix[y0 * (W + 1) + x1 + 1]! -
+				prefix[(y1 + 1) * (W + 1) + x0]! +
+				prefix[y0 * (W + 1) + x0]!
+			);
+		};
+		let risk = 0;
+		for (const inst of instances) {
+			if (!inst.placed) continue;
+			// 電柱 (2x2・半径5) が機械矩形に届く左上位置の範囲
+			if (rectSum(inst.x - 6, inst.y - 6, inst.x + inst.w + 4, inst.y + inst.h + 4) === 0) risk++;
+		}
+		return risk;
+	};
+	// 外周で囲われた空きセル数。実占有だけを減らす移動は、細長い腕で
+	// 大きな空洞を囲っても無料になってしまうため、外周面積の目標に
+	// 合わせて空洞をコストに入れる。訪問印は世代スタンプで再利用する。
+	const floodStamp = new Int32Array(PLOT_WIDTH * PLOT_HEIGHT);
+	let floodGen = 0;
+	const enclosedEmpty = (): number => {
+		let minX = PLOT_WIDTH;
+		let minY = PLOT_HEIGHT;
+		let maxX = -1;
+		let maxY = -1;
+		let occupied = 0;
+		for (let y = 0; y < PLOT_HEIGHT; y++) {
+			for (let x = 0; x < PLOT_WIDTH; x++) {
+				if (grid.state[y * PLOT_WIDTH + x] === CELL_FREE) continue;
+				occupied++;
+				if (x < minX) minX = x;
+				if (y < minY) minY = y;
+				if (x > maxX) maxX = x;
+				if (y > maxY) maxY = y;
+			}
+		}
+		if (occupied === 0) return 0;
+		floodGen++;
+		const stack: number[] = [];
+		const pushFree = (x: number, y: number): void => {
+			if (x < minX - 1 || y < minY - 1 || x > maxX + 1 || y > maxY + 1) return;
+			if (x < 0 || y < 0 || x >= PLOT_WIDTH || y >= PLOT_HEIGHT) {
+				// 区画外は外側として扱うため、境界セルから外へは抜けられる
+				return;
+			}
+			const idx = y * PLOT_WIDTH + x;
+			if (floodStamp[idx] === floodGen || grid.state[idx] !== CELL_FREE) return;
+			floodStamp[idx] = floodGen;
+			stack.push(idx);
+		};
+		for (let x = minX - 1; x <= maxX + 1; x++) {
+			pushFree(x, minY - 1);
+			pushFree(x, maxY + 1);
+		}
+		for (let y = minY; y <= maxY; y++) {
+			pushFree(minX - 1, y);
+			pushFree(maxX + 1, y);
+		}
+		let exterior = 0;
+		while (stack.length > 0) {
+			const idx = stack.pop()!;
+			exterior++;
+			const x = idx % PLOT_WIDTH;
+			const y = (idx / PLOT_WIDTH) | 0;
+			pushFree(x + 1, y);
+			pushFree(x - 1, y);
+			pushFree(x, y + 1);
+			pushFree(x, y - 1);
+		}
+		const bboxArea = (maxX - minX + 1) * (maxY - minY + 1);
+		// 外接矩形内の空きのうち、外側から到達できる分を除いた残りが空洞。
+		// 境界の外側リング分は exterior に含まれるため差し引く。
+		let ringFree = 0;
+		for (let x = minX - 1; x <= maxX + 1; x++) {
+			for (const y of [minY - 1, maxY + 1]) {
+				if (x >= 0 && y >= 0 && x < PLOT_WIDTH && y < PLOT_HEIGHT && grid.state[y * PLOT_WIDTH + x] === CELL_FREE) ringFree++;
+			}
+		}
+		for (let y = minY; y <= maxY; y++) {
+			for (const x of [minX - 1, maxX + 1]) {
+				if (x >= 0 && y >= 0 && x < PLOT_WIDTH && y < PLOT_HEIGHT && grid.state[y * PLOT_WIDTH + x] === CELL_FREE) ringFree++;
+			}
+		}
+		return Math.max(0, bboxArea - occupied - (exterior - ringFree));
+	};
+	const totalCost = (): number => {
+		const unrouted = unroutedTotal();
+		return (
+			unrouted * 100000 +
+			(unrouted === 0 ? powerRisk() * 5000 : 0) +
+			beltCellsTotal() +
+			grid.bridges.size * 4 +
+			machineBBoxArea() * 0.25 +
+			(unrouted === 0 ? enclosedEmpty() * 0.15 : 0)
+		);
+	};
 
+	/** 入力ポート前面セルのキャッシュ (移動評価ごとの再計算を避ける) */
+	const frontCache = new Map<GInstance, { x: number; y: number }[]>();
+	const refreshFront = (inst: GInstance): void => {
+		const m = getMachine(inst.recipe.machineId);
+		frontCache.set(
+			inst,
+			globalPorts(m.w, m.h, m.inputs, inst.x, inst.y, inst.rotation).map((p) => ({
+				x: p.x + DIR_DELTA[p.dir].dx,
+				y: p.y + DIR_DELTA[p.dir].dy,
+			})),
+		);
+	};
+	for (const inst of instances) if (inst.placed) refreshFront(inst);
 	/** 他の機械の入力ポート前面セルを覆う矩形か */
 	const coversOthersFront = (self: GInstance, x: number, y: number, w: number, h: number): boolean => {
-		for (const other of instances) {
+		for (const [other, cells] of frontCache) {
 			if (other === self || !other.placed) continue;
-			const m = getMachine(other.recipe.machineId);
-			for (const p of globalPorts(m.w, m.h, m.inputs, other.x, other.y, other.rotation)) {
-				const fx = p.x + DIR_DELTA[p.dir].dx;
-				const fy = p.y + DIR_DELTA[p.dir].dy;
-				if (fx >= x && fx < x + w && fy >= y && fy < y + h) return true;
+			for (const c of cells) {
+				if (c.x >= x && c.x < x + w && c.y >= y && c.y < y + h) return true;
 			}
 		}
 		return false;
 	};
 
+	// 横移動 (同程度のコストの移動) を時々受け入れて局所最適から抜ける。
+	// 最良状態を保持し、最後に悪化していたら戻す。
+	let moveCounter = 0;
+	let bestCost = totalCost();
+	let bestSnap = snapshotRoutes(ctx, links);
+	let bestPos = instances.map((i) => ({ x: i.x, y: i.y, rotation: i.rotation, w: i.w, h: i.h }));
+	const recordBest = (): void => {
+		const c = totalCost();
+		if (c < bestCost - 1e-9) {
+			bestCost = c;
+			bestSnap = snapshotRoutes(ctx, links);
+			bestPos = instances.map((i) => ({ x: i.x, y: i.y, rotation: i.rotation, w: i.w, h: i.h }));
+		}
+	};
 	let improved = true;
-	while (improved && Date.now() - startedAt < budgetMs) {
+	while (improved && withinBudget()) {
 		improved = false;
-		// 未配線リンクを持つ機械を先に動かす
-		const order = [...instances.filter((i) => i.placed)].sort((a, b) => {
-			const ua = links.some((l) => !l.cells && (l.from === a || l.to === a)) ? 0 : 1;
-			const ub = links.some((l) => !l.cells && (l.from === b || l.to === b)) ? 0 : 1;
-			return ua - ub;
-		});
+		// 未配線リンクがある間は、関係する機械 (当事者・同レシピ・
+		// 同アイテムの生産者/消費者) だけを動かす。全台を毎回評価すると
+		// 予算の大半が無関係な機械の移動試行に消える。
+		const unrouted = links.filter((l) => !l.cells);
+		let order: GInstance[];
+		if (unrouted.length > 0) {
+			const focus = new Set<GInstance>();
+			const focusRecipes = new Set<Recipe>();
+			const focusItems = new Set<ItemId>();
+			for (const l of unrouted) {
+				if (l.from) focus.add(l.from);
+				if (l.to) focus.add(l.to);
+				if (l.from) focusRecipes.add(l.from.recipe);
+				if (l.to) focusRecipes.add(l.to.recipe);
+				focusItems.add(l.item);
+			}
+			for (const inst of instances) {
+				if (!inst.placed) continue;
+				if (focusRecipes.has(inst.recipe)) focus.add(inst);
+				if (focusItems.has(inst.recipe.producedItemId)) focus.add(inst);
+				if (inst.recipe.ingredients.some((ing) => focusItems.has(ing.itemId))) focus.add(inst);
+			}
+			order = [...focus].filter((i) => i.placed);
+		} else {
+			order = instances.filter((i) => i.placed);
+		}
 		for (const inst of order) {
-			if (Date.now() - startedAt >= budgetMs) break;
+			if (!withinBudget()) break;
 			const m = getMachine(inst.recipe.machineId);
 			const moves: { dx: number; dy: number; rotation: Rotation }[] = [];
 			for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1], [2, 0], [-2, 0], [0, 2], [0, -2], [4, 0], [-4, 0], [0, 4], [0, -4], [1, 1], [-1, 1], [1, -1], [-1, -1]] as const) {
@@ -1783,8 +2740,17 @@ function improveLayout(ctx: RouteContext, instances: GInstance[], links: GLink[]
 			for (const rotation of [90, 180, 270] as Rotation[]) {
 				if (rotation !== inst.rotation) moves.push({ dx: 0, dy: 0, rotation });
 			}
+			// 未配線が僅かな場合は大きな移動も試す (相手機械の近くへ寄せる)
+			if (unrouted.length > 0 && unrouted.length <= 3) {
+				for (const [dx, dy] of [[6, 0], [-6, 0], [0, 6], [0, -6], [9, 0], [-9, 0], [0, 9], [0, -9], [6, 6], [-6, 6], [6, -6], [-6, -6], [12, 0], [-12, 0], [0, 12], [0, -12]] as const) {
+					moves.push({ dx, dy, rotation: inst.rotation });
+				}
+			}
+			let instImproved = false;
 			for (const move of moves) {
-				if (Date.now() - startedAt >= budgetMs) break;
+				evaluated++;
+				yield tick();
+				if (!withinBudget()) break;
 				const nx = inst.x + move.dx;
 				const ny = inst.y + move.dy;
 				const { w: nw, h: nh } = getRotatedDimensions(m.w, m.h, move.rotation);
@@ -1796,6 +2762,24 @@ function improveLayout(ctx: RouteContext, instances: GInstance[], links: GLink[]
 						l.to === inst ||
 						(l.cells !== null && l.cells.some((c) => c.x >= nx && c.x < nx + nw && c.y >= ny && c.y < ny + nh)),
 				);
+				// 置けない移動はスナップショット前に棄却する。移動先の
+				// ベルト/ブリッジは影響リンクとして剥がされるため障害に
+				// ならない。障害は他機械・インフラの固体と機械禁止セルだけ。
+				let placeable = nx >= 0 && ny >= 0 && nx + nw <= PLOT_WIDTH && ny + nh <= PLOT_HEIGHT;
+				if (placeable) {
+					outer: for (let dy = 0; dy < nh; dy++) {
+						for (let dx = 0; dx < nw; dx++) {
+							const cx = nx + dx;
+							const cy = ny + dy;
+							const inOwn = cx >= inst.x && cx < inst.x + inst.w && cy >= inst.y && cy < inst.y + inst.h;
+							if (grid.machineBlock[grid.idx(cx, cy)] === 1 || (!inOwn && grid.at(cx, cy) === CELL_SOLID)) {
+								placeable = false;
+								break outer;
+							}
+						}
+					}
+				}
+				if (!placeable || coversOthersFront(inst, nx, ny, nw, nh)) continue;
 				// 巻き戻しは全体スナップショットで正確に行う。リンク単位の
 				// 再コミットは、試行中に他リンクが作ったブリッジと競合して
 				// グリッドを壊すことがあった (実測: 宙に浮いたブリッジ軸)。
@@ -1825,10 +2809,16 @@ function improveLayout(ctx: RouteContext, instances: GInstance[], links: GLink[]
 					const db = b.from && b.to ? Math.abs(b.from.x - b.to.x) + Math.abs(b.from.y - b.to.y) : 0;
 					return da - db;
 				});
-				for (const l of reroute) tryRouteLink(ctx, links, l, 220);
+				for (const l of reroute) yield* mapSteps(tryRouteLink(ctx, links, l, 700), tick);
 				const afterCost = totalCost();
-				if (afterCost < beforeCost - 1e-9) {
+				moveCounter++;
+				const sideways =
+					unrouted.length > 0 && afterCost <= beforeCost + 3000 * (1 + seed) && (moveCounter + seed * 2) % 5 === 0;
+				if (afterCost < beforeCost - 1e-9 || sideways) {
 					improved = true;
+					instImproved = true;
+					refreshFront(inst);
+					recordBest();
 					break; // この機械はひとまず確定し、次の機械へ
 				}
 				// 巻き戻し (グリッドと全リンクを試行前の状態へ)
@@ -1839,7 +2829,179 @@ function improveLayout(ctx: RouteContext, instances: GInstance[], links: GLink[]
 				inst.w = old.w;
 				inst.h = old.h;
 			}
+
+			// 位置交換: 空きへの移動では解けない詰まりを、同サイズ機械との
+			// 入れ替えで解く。未配線がある間だけ、近い候補に絞って試す。
+			if (!instImproved && unrouted.length > 0 && unrouted.length <= 3 && withinBudget()) {
+				const partners = instances
+					.filter(
+						(o) =>
+							o !== inst &&
+							o.placed &&
+							o.w === inst.w &&
+							o.h === inst.h &&
+							o.recipe !== inst.recipe &&
+							Math.abs(o.x - inst.x) + Math.abs(o.y - inst.y) <= 36,
+					)
+					.sort((a, b) => Math.abs(a.x - inst.x) + Math.abs(a.y - inst.y) - (Math.abs(b.x - inst.x) + Math.abs(b.y - inst.y)))
+					.slice(0, 3);
+				for (const other of partners) {
+					evaluated++;
+					yield tick();
+					if (!withinBudget()) break;
+					const affected = links.filter(
+						(l) => l.from === inst || l.to === inst || l.from === other || l.to === other,
+					);
+					const before = snapshotRoutes(ctx, links);
+					const beforeCost = totalCost();
+					const aOld = { x: inst.x, y: inst.y };
+					const bOld = { x: other.x, y: other.y };
+					for (const l of affected) releaseLink(ctx, l);
+					grid.clearRect(inst.x, inst.y, inst.w, inst.h);
+					grid.clearRect(other.x, other.y, other.w, other.h);
+					inst.x = bOld.x;
+					inst.y = bOld.y;
+					other.x = aOld.x;
+					other.y = aOld.y;
+					refreshFront(inst);
+					refreshFront(other);
+					const ok =
+						grid.canPlaceMachine(inst.x, inst.y, inst.w, inst.h) &&
+						!coversOthersFront(inst, inst.x, inst.y, inst.w, inst.h);
+					if (ok) {
+						grid.setSolidRect(inst.x, inst.y, inst.w, inst.h);
+					}
+					const ok2 =
+						ok &&
+						grid.canPlaceMachine(other.x, other.y, other.w, other.h) &&
+						!coversOthersFront(other, other.x, other.y, other.w, other.h);
+					if (!ok2) {
+						restoreRoutes(ctx, before);
+						inst.x = aOld.x;
+						inst.y = aOld.y;
+						other.x = bOld.x;
+						other.y = bOld.y;
+						refreshFront(inst);
+						refreshFront(other);
+						continue;
+					}
+					grid.setSolidRect(other.x, other.y, other.w, other.h);
+					const reroute = [...affected].sort((a, b) => {
+						const da = a.from && a.to ? Math.abs(a.from.x - a.to.x) + Math.abs(a.from.y - a.to.y) : 0;
+						const db = b.from && b.to ? Math.abs(b.from.x - b.to.x) + Math.abs(b.from.y - b.to.y) : 0;
+						return da - db;
+					});
+					for (const l of reroute) yield* mapSteps(tryRouteLink(ctx, links, l, 700), tick);
+					if (totalCost() < beforeCost - 1e-9) {
+						improved = true;
+						recordBest();
+						break;
+					}
+					restoreRoutes(ctx, before);
+					inst.x = aOld.x;
+					inst.y = aOld.y;
+					other.x = bOld.x;
+					other.y = bOld.y;
+					refreshFront(inst);
+					refreshFront(other);
+				}
+			}
 		}
+	}
+	if (totalCost() > bestCost + 1e-9) {
+		restoreRoutes(ctx, bestSnap);
+		instances.forEach((inst, i) => {
+			const p = bestPos[i]!;
+			inst.x = p.x;
+			inst.y = p.y;
+			inst.rotation = p.rotation;
+			inst.w = p.w;
+			inst.h = p.h;
+		});
+	}
+}
+
+/**
+ * 失敗リンク救済: 当事者の機械を相手 (供給点・生産者・消費者) の近くへ
+ * 移し、影響リンクを引き直す。未配線数が減る場合だけ採用する。
+ * 局所改良の小さい移動では届かない、内側に閉じ込められた機械向け。
+ */
+function* relocateForFailed(ctx: RouteContext, instances: GInstance[], links: GLink[]): ProgressSteps<void> {
+	const grid = ctx.grid;
+	const failures = (): number => links.filter((l) => !l.cells).length;
+	for (let round = 0; round < 3 && !overCtxDeadline(ctx); round++) {
+		const failed = links.filter((l) => !l.cells && (l.from?.placed ?? true) && (l.to?.placed ?? true));
+		if (failed.length === 0) return;
+		let progressed = false;
+		for (const f of failed) {
+			if (f.cells) continue;
+			const movers: { inst: GInstance; anchorX: number; anchorY: number }[] = [];
+			if (f.to && f.source) movers.push({ inst: f.to, anchorX: f.source.port.x, anchorY: f.source.port.y });
+			if (f.to && f.from) movers.push({ inst: f.to, anchorX: f.from.x, anchorY: f.from.y });
+			if (f.from && f.to) movers.push({ inst: f.from, anchorX: f.to.x, anchorY: f.to.y });
+			if (f.from && f.kind === "delivery") movers.push({ inst: f.from, anchorX: grid.coreX, anchorY: CORE_Y });
+			for (const { inst, anchorX, anchorY } of movers) {
+				yield { stage: "未配線リンク再試行", detail: `機械を移して再試行・残り${failed.length}本`, fraction: 0.91 };
+				const beforeFailures = failures();
+				const candidates: { x: number; y: number; dist: number }[] = [];
+				for (let y = 0; y + inst.h <= PLOT_HEIGHT; y++) {
+					for (let x = 0; x + inst.w <= PLOT_WIDTH; x++) {
+						if (x === inst.x && y === inst.y) continue;
+						candidates.push({ x, y, dist: Math.abs(x - anchorX) + Math.abs(y - anchorY) });
+					}
+				}
+				candidates.sort((a, b) => a.dist - b.dist);
+				let done = false;
+				for (const cand of candidates.slice(0, 240)) {
+					// 置けるか (自分の旧矩形と影響ベルトは剥がされる)
+					let placeable = true;
+					for (let dy = 0; dy < inst.h && placeable; dy++) {
+						for (let dx = 0; dx < inst.w; dx++) {
+							const cx = cand.x + dx;
+							const cy = cand.y + dy;
+							const inOwn = cx >= inst.x && cx < inst.x + inst.w && cy >= inst.y && cy < inst.y + inst.h;
+							if (grid.machineBlock[grid.idx(cx, cy)] === 1 || (!inOwn && grid.at(cx, cy) === CELL_SOLID)) {
+								placeable = false;
+								break;
+							}
+						}
+					}
+					if (!placeable) continue;
+					const affected = links.filter(
+						(l) =>
+							l.from === inst ||
+							l.to === inst ||
+							(l.cells !== null && l.cells.some((c) => c.x >= cand.x && c.x < cand.x + inst.w && c.y >= cand.y && c.y < cand.y + inst.h)),
+					);
+					const before = snapshotRoutes(ctx, links);
+					const old = { x: inst.x, y: inst.y };
+					for (const l of affected) releaseLink(ctx, l);
+					grid.clearRect(inst.x, inst.y, inst.w, inst.h);
+					inst.x = cand.x;
+					inst.y = cand.y;
+					if (!grid.canPlaceMachine(cand.x, cand.y, inst.w, inst.h)) {
+						restoreRoutes(ctx, before);
+						inst.x = old.x;
+						inst.y = old.y;
+						continue;
+					}
+					grid.setSolidRect(cand.x, cand.y, inst.w, inst.h);
+					// 失敗リンクを先に引き、残りを短い順に引き直す
+					const ordered = [...affected].sort((a, b) => (a === f ? -1 : b === f ? 1 : (a.cells?.length ?? 0) - (b.cells?.length ?? 0)));
+					for (const l of ordered) yield* tryRouteLink(ctx, links, l, 1400);
+					if (failures() < beforeFailures) {
+						progressed = true;
+						done = true;
+						break;
+					}
+					restoreRoutes(ctx, before);
+					inst.x = old.x;
+					inst.y = old.y;
+				}
+				if (done) break;
+			}
+		}
+		if (!progressed) return;
 	}
 }
 
@@ -1847,7 +3009,23 @@ function improveLayout(ctx: RouteContext, instances: GInstance[], links: GLink[]
 /* 送電                                                                */
 /* ------------------------------------------------------------------ */
 
-function placePower(grid: Grid, instances: GInstance[], stash: { x: number; y: number } | null): { pylons: { facility: PowerLine; x: number; y: number }[]; uncovered: string[] } {
+/** 送電配置。送電設備1基ごとに進捗を yield する (配分 0.9) */
+function* placePower(
+	grid: Grid,
+	instances: GInstance[],
+	stash: { x: number; y: number } | null,
+	existing: { facility: PowerLine; x: number; y: number }[] = [],
+	channelOnly = false,
+): ProgressSteps<{ pylons: { facility: PowerLine; x: number; y: number }[]; uncovered: string[]; uncoveredTargets: { x: number; y: number; w: number; h: number; label: string }[] }> {
+	// channelOnly: 機械の無い行 (配線チャネル) にだけ置く。配線前に
+	// 送電場所を確保しつつ、ベルトの通り道を塞ぎすぎないため。
+	const machineRows = new Set<number>();
+	if (channelOnly) {
+		for (const i of instances) {
+			if (!i.placed) continue;
+			for (let y = i.y; y < i.y + i.h; y++) machineRows.add(y);
+		}
+	}
 	interface Target {
 		x: number;
 		y: number;
@@ -1866,10 +3044,13 @@ function placePower(grid: Grid, instances: GInstance[], stash: { x: number; y: n
 		const ry1 = py + ph - 1 + r;
 		return t.x <= rx1 && t.x + t.w - 1 >= rx0 && t.y <= ry1 && t.y + t.h - 1 >= ry0;
 	};
-	const pylons: { facility: PowerLine; x: number; y: number }[] = [];
-	const uncovered = new Set(targets);
+	const pylons: { facility: PowerLine; x: number; y: number }[] = [...existing];
+	const uncovered = new Set(
+		targets.filter((t) => !existing.some((p) => covers(p.x, p.y, p.facility.w, p.facility.h, p.facility.inradius, t))),
+	);
 	for (const kind of [ELECTRIC_PYLON, RELAY_TOWER]) {
 		while (uncovered.size > 0) {
+			yield { stage: "送電設備", detail: `${pylons.length}基配置済み・残り対象 ${uncovered.size}件`, fraction: 0.9 };
 			let bestPos: { x: number; y: number; covered: Target[] } | null = null;
 			for (let y = 0; y + kind.h <= PLOT_HEIGHT; y++) {
 				for (let x = 0; x + kind.w <= PLOT_WIDTH; x++) {
@@ -1880,6 +3061,11 @@ function placePower(grid: Grid, instances: GInstance[], stash: { x: number; y: n
 						}
 					}
 					if (!free) continue;
+					if (channelOnly) {
+						let inChannel = true;
+						for (let dy = 0; dy < kind.h; dy++) if (machineRows.has(y + dy)) inChannel = false;
+						if (!inChannel) continue;
+					}
 					const covered = [...uncovered].filter((t) => covers(x, y, kind.w, kind.h, kind.inradius, t));
 					if (covered.length === 0) continue;
 					if (!bestPos || covered.length > bestPos.covered.length) bestPos = { x, y, covered };
@@ -1892,7 +3078,7 @@ function placePower(grid: Grid, instances: GInstance[], stash: { x: number; y: n
 		}
 		if (uncovered.size === 0) break;
 	}
-	return { pylons, uncovered: [...uncovered].map((t) => t.label) };
+	return { pylons, uncovered: [...uncovered].map((t) => `${t.label} (${t.x},${t.y})`), uncoveredTargets: [...uncovered] };
 }
 
 /* ------------------------------------------------------------------ */
@@ -1923,6 +3109,79 @@ function bridgeRotation(vTo: Direction, hTo: Direction): Rotation {
 /* 組み立て                                                            */
 /* ------------------------------------------------------------------ */
 
+
+/**
+ * 送電救済: 配線後に空きが無くて電柱を置けない機械がある場合、候補矩形に
+ * 掛かるベルトを剥がして電柱を置き、剥がしたリンクを引き直す。
+ * 全て引き直せた場合だけ採用し、駄目なら元に戻して次の候補を試す。
+ */
+function* placePowerWithRescue(
+	ctx: RouteContext,
+	instances: GInstance[],
+	links: GLink[],
+	stash: { x: number; y: number } | null,
+	existing: { facility: PowerLine; x: number; y: number }[] = [],
+): ProgressSteps<{ pylons: { facility: PowerLine; x: number; y: number }[]; uncovered: string[] }> {
+	const grid = ctx.grid;
+	let pylons: { facility: PowerLine; x: number; y: number }[] = [...existing];
+	for (let guard = 0; guard < 12 && !overCtxDeadline(ctx); guard++) {
+		const res = yield* placePower(grid, instances, stash, pylons);
+		pylons = res.pylons;
+		if (res.uncoveredTargets.length === 0) return { pylons, uncovered: [] };
+		const target = res.uncoveredTargets[0]!;
+		interface Cand { kind: PowerLine; x: number; y: number; ripped: GLink[] }
+		const cands: Cand[] = [];
+		for (const kind of [ELECTRIC_PYLON, RELAY_TOWER]) {
+			for (let y = Math.max(0, target.y - kind.inradius - kind.h); y <= target.y + target.h + kind.inradius; y++) {
+				for (let x = Math.max(0, target.x - kind.inradius - kind.w); x <= target.x + target.w + kind.inradius; x++) {
+					if (x + kind.w > PLOT_WIDTH || y + kind.h > PLOT_HEIGHT) continue;
+					const rx0 = x - kind.inradius;
+					const ry0 = y - kind.inradius;
+					const rx1 = x + kind.w - 1 + kind.inradius;
+					const ry1 = y + kind.h - 1 + kind.inradius;
+					if (!(target.x <= rx1 && target.x + target.w - 1 >= rx0 && target.y <= ry1 && target.y + target.h - 1 >= ry0)) continue;
+					let ok = true;
+					for (let dy = 0; dy < kind.h && ok; dy++) {
+						for (let dx = 0; dx < kind.w && ok; dx++) {
+							const st = grid.at(x + dx, y + dy);
+							if (st !== CELL_FREE && st !== CELL_BELT) ok = false;
+						}
+					}
+					if (!ok) continue;
+					const ripped = links.filter(
+						(l) => l.cells && l.cells.some((c) => c.x >= x && c.x < x + kind.w && c.y >= y && c.y < y + kind.h),
+					);
+					cands.push({ kind, x, y, ripped });
+				}
+			}
+		}
+		cands.sort((a, b) => a.ripped.length - b.ripped.length);
+		let rescued = false;
+		for (const cand of cands.slice(0, 200)) {
+			yield { stage: "送電設備", detail: `救済配置を試行中・残り対象 ${res.uncoveredTargets.length}件`, fraction: 0.92 };
+			const before = snapshotRoutes(ctx, links);
+			for (const l of cand.ripped) releaseLink(ctx, l);
+			grid.setSolidRect(cand.x, cand.y, cand.kind.w, cand.kind.h);
+			let allOk = true;
+			for (const l of cand.ripped) {
+				if (!(yield* tryRouteLink(ctx, links, l, 700))) {
+					allOk = false;
+					break;
+				}
+			}
+			if (allOk) {
+				pylons.push({ facility: cand.kind, x: cand.x, y: cand.y });
+				rescued = true;
+				break;
+			}
+			restoreRoutes(ctx, before);
+		}
+		if (!rescued) return { pylons, uncovered: res.uncovered };
+	}
+	const res = yield* placePower(grid, instances, stash, pylons);
+	return { pylons: res.pylons, uncovered: res.uncovered };
+}
+
 function assemble(
 	plan: ProductionPlan,
 	instances: GInstance[],
@@ -1932,13 +3191,27 @@ function assemble(
 	stash: { x: number; y: number } | null,
 	pylons: { facility: PowerLine; x: number; y: number }[],
 	violations: string[],
+	hubPatternId?: HubPatternId,
 ): LayoutResult {
-	const facilities: PlacedFacility[] = [...infra.facilities];
-	// 使われた搬出口だけを施設として残す
+	// 使われた搬出口だけを施設として残す。ハブ部品も、使われた搬出口の
+	// 付着先と、基礎からそこまでの連結に必要な分だけ残す (未使用の
+	// スパイン末端は占有と外接矩形を膨らませるだけのため)。
 	const usedUnloaders = new Set<PlacedFacility>();
 	for (const l of links) {
 		if (l.kind === "supply" && l.cells && l.source?.unloader) usedUnloaders.add(l.source.unloader);
 	}
+	let maxTopSectionX = -1;
+	let maxLeftSectionY = -1;
+	for (const pf of usedUnloaders) {
+		if (pf.rotation === 0) maxTopSectionX = Math.max(maxTopSectionX, pf.x - (pf.x % DEPOT_BUS_SECTION.w === 4 ? 0 : 3));
+		else maxLeftSectionY = Math.max(maxLeftSectionY, Math.floor((pf.y - 4) / DEPOT_BUS_SECTION.w) * DEPOT_BUS_SECTION.w + 4);
+	}
+	const facilities: PlacedFacility[] = infra.facilities.filter((pf) => {
+		if (pf.facility.id !== DEPOT_BUS_SECTION.id) return true;
+		if (pf.rotation === 0) return pf.x <= maxTopSectionX;
+		if (pf.x > 4) return true; // 境界供給スパインは連結維持のため残す
+		return pf.y <= maxLeftSectionY;
+	});
 	for (const pf of usedUnloaders) facilities.push(pf);
 	if (stash) facilities.push({ facility: PROTOCOL_STASH, x: stash.x, y: stash.y, rotation: 0 });
 	const machines: MachineInstance[] = [];
@@ -1984,18 +3257,34 @@ function assemble(
 		connections.push({ item: l.item, flow: l.flow, kind: l.kind, beltCells: l.cells.length, horizontalRun: false });
 		if (l.kind === "stage") maxBeltRun = Math.max(maxBeltRun, l.cells.length);
 	}
+	// 固定ハブは使った区間だけ残さず、辺の端から端まで補完する。
+	// 補完できない配置は違反として明示し、最低限のまま完成扱いにしない。
+	let outFacilities = facilities;
+	let outWidth = maxX;
+	let outHeight = maxY;
+	if (hubPattern(hubPatternId).placement === "fixed-perimeter") {
+		const completed = completeFixedHub(facilities, maxX, maxY, hubPatternId);
+		if (completed) {
+			outFacilities = completed.facilities;
+			outWidth = completed.width;
+			outHeight = completed.height;
+		} else {
+			violations.push("固定ハブを端から端まで設置できませんでした (既存施設と重なります)");
+		}
+	}
 	return {
 		plan,
-		facilities,
+		facilities: outFacilities,
 		machines,
 		connections,
-		core: { x: CORE_X, y: CORE_Y },
+		core: { x: infra.coreX, y: CORE_Y },
 		pylons,
-		width: maxX,
-		height: maxY,
+		width: outWidth,
+		height: outHeight,
 		maxBeltRun,
 		horizontalRunCount: 0,
 		violations,
+		hubPattern: hubPatternId,
 	};
 }
 
@@ -2006,6 +3295,32 @@ function assemble(
 export interface GoalBuildOptions {
 	/** 第3フェーズ (局所改良) の時間予算 (ms)。既定は台数に応じて最大 12 秒 */
 	improveMs?: number;
+	/** 配置方式。lattice は完成優先の格子配置 */
+	placement?: "goal" | "lattice" | "bands" | "columns" | "rows" | "modules";
+	routeOrder?: "supply-first" | "stage-first" | "short-first" | "modules" | "long-first";
+	bandGapX?: number;
+	bandGapY?: number;
+	bandOriginX?: number;
+	bandMaxX?: number;
+	bandStartY?: number;
+	bandOrder?: number;
+	routeMaxCost?: number;
+	/** 列配置の積み高さ上限 */
+	columnHeight?: number;
+	columnGapX?: number;
+	columnGapY?: number;
+	columnOriginX?: number;
+	columnStartY?: number;
+	/** 配線再試行の時間上限 (ms)。候補の当たり付けでは小さくする */
+	routeRetryMs?: number;
+	/** 協約核心のx位置。既定は右端 (70)。小規模では左へ寄せて外接幅を減らす */
+	coreX?: number;
+	/** モジュール境界に供給ハブスパインを確保する (3モジュール配置用) */
+	supplySpines?: boolean;
+	/** 全体の計算時間上限 (ms)。超えたら救済フェーズを打ち切って返す */
+	deadlineMs?: number;
+	/** 倉庫連結ハブのマップ別パターン (固定辺・自由配置上限のルール) */
+	hubPattern?: HubPatternId;
 }
 
 
@@ -2028,7 +3343,20 @@ export function isGoalScale(plan: ProductionPlan): boolean {
 }
 
 /** ゴール起点ビルダーで1プラン分のレイアウトを作る */
+/** 大規模ビルドを最後まで同期実行する (従来API)。実体は buildGoalLayoutSteps */
 export function buildGoalLayout(plan: ProductionPlan, options: GoalBuildOptions = {}): LayoutResult {
+	return runStepsSync(buildGoalLayoutSteps(plan, options));
+}
+
+/**
+ * 大規模ビルドの本体。段階ごとの配分 (配置0.1 / 配線0.2 / 再割当て0.08 /
+ * 局所改良0.47 / 仕上げ0.15) は処理時間の実測比に基づく目安で、各段階の
+ * 内側は実件数・実経過時間で進む。
+ */
+export function* buildGoalLayoutSteps(plan: ProductionPlan, options: GoalBuildOptions = {}): ProgressSteps<LayoutResult> {
+	const buildStartedAt = activeNow();
+	const overDeadline = (): boolean => options.deadlineMs !== undefined && activeNow() - buildStartedAt > options.deadlineMs;
+	yield { stage: "機械配置", detail: `0/${plan.totalMachines}台`, fraction: 0 };
 	const stages = computeStages(plan);
 	const instances: GInstance[] = [];
 	instancesIndex.clear();
@@ -2044,7 +3372,7 @@ export function buildGoalLayout(plan: ProductionPlan, options: GoalBuildOptions 
 				rotation: 0,
 				w: m.w,
 				h: m.h,
-				utilization: rp.utilization,
+				utilization: rp.utilizations?.[i] ?? rp.utilization,
 				surplusRate: rp.count > 0 ? rp.surplusRate / rp.count : 0,
 				placed: false,
 			};
@@ -2055,16 +3383,21 @@ export function buildGoalLayout(plan: ProductionPlan, options: GoalBuildOptions 
 	const links = buildLinks(plan, instances);
 
 	const grid = new Grid();
-	const infra = placeInfra(grid);
+	const infra = placeInfra(grid, options.placement !== "lattice" && options.placement !== "bands" && options.placement !== "columns" && options.placement !== "rows" && options.placement !== "modules", links.filter((l) => l.kind === "supply").length, options.coreX, options.supplySpines ? (options.bandOrder === 2 ? [39] : [26, 53]) : [], options.hubPattern);
 
 	// 第1フェーズ: 機械だけをゴールから逆向きに置く
-	placeMachines(grid, plan, instances, links);
+	if (options.placement === "lattice") yield* placeMachinesLattice(grid, plan, instances, options.bandMaxX, options.bandGapX, options.bandGapY, options.bandOriginX, options.bandStartY);
+	else if (options.placement === "bands") yield* placeMachinesBands(grid, plan, instances, options.bandGapX, options.bandGapY, options.bandOriginX, options.bandMaxX, options.bandStartY, options.bandOrder);
+	else if (options.placement === "columns") yield* placeMachinesColumns(grid, plan, instances, options.columnHeight, options.columnGapX, options.columnGapY, options.columnOriginX, options.columnStartY);
+	else if (options.placement === "rows") yield* placeMachinesRows(grid, plan, instances, options.bandGapX, options.bandGapY, options.bandOriginX, options.bandMaxX, options.bandStartY, options.bandOrder);
+	else if (options.placement === "modules") yield* placeMachinesModules(grid, plan, instances, options.bandOrder, options.bandGapX, options.bandGapY, options.bandOriginX, options.bandMaxX, options.bandStartY, options.supplySpines);
+	else yield* placeMachines(grid, plan, instances, links);
 
 	// 貯蔵箱 (余りがある場合だけ、核心の下面ポートの左下に置く)
 	let stash: { x: number; y: number } | null = null;
 	if (links.some((l) => l.kind === "surplus")) {
 		outer: for (let y = CORE_FRONT_ROW_Y + 2; y + PROTOCOL_STASH.h <= PLOT_HEIGHT; y++) {
-			for (let x = CORE_X - 14; x + PROTOCOL_STASH.w <= CORE_X; x++) {
+			for (let x = Math.max(0, grid.coreX - 14); x + PROTOCOL_STASH.w <= grid.coreX; x++) {
 				if (grid.canPlaceMachine(x, y, PROTOCOL_STASH.w, PROTOCOL_STASH.h)) {
 					stash = { x, y };
 					break outer;
@@ -2072,6 +3405,26 @@ export function buildGoalLayout(plan: ProductionPlan, options: GoalBuildOptions 
 			}
 		}
 		if (stash) grid.setSolidRect(stash.x, stash.y, PROTOCOL_STASH.w, PROTOCOL_STASH.h);
+	}
+
+	// モジュール配置では境界列に送電設備を先置きする。境界は機械が
+	// 置かれない列であり、配線後にベルトで埋まると境界付近の機械へ
+	// 電柱を置けなくなる (実測: 未送電が境界付近に集中した)。
+	let earlyPylons: { facility: PowerLine; x: number; y: number }[] = [];
+	if (options.placement === "modules" && !options.supplySpines) {
+		for (const px of [28, 52]) {
+			for (let py = 10; py + 2 <= PLOT_HEIGHT; py += 12) {
+				let free = true;
+				for (let dy = 0; dy < 2 && free; dy++) {
+					for (let dx = 0; dx < 2 && free; dx++) {
+						if (grid.at(px + dx, py + dy) !== CELL_FREE) free = false;
+					}
+				}
+				if (!free) continue;
+				grid.setSolidRect(px, py, ELECTRIC_PYLON.w, ELECTRIC_PYLON.h);
+				earlyPylons.push({ facility: ELECTRIC_PYLON, x: px, y: py });
+			}
+		}
 	}
 
 	// 機械外接 + 余白を配線のソフト矩形にする
@@ -2086,9 +3439,14 @@ export function buildGoalLayout(plan: ProductionPlan, options: GoalBuildOptions 
 		sx1 = Math.max(sx1, i.x + i.w - 1);
 		sy1 = Math.max(sy1, i.y + i.h - 1);
 	}
-	// 供給チャネル: トランク列の全セル + 全機械の入力ポート前面セル
+	// 供給チャネル: トランク列の全セル + 全機械の入力ポート前面セル。
+	// モジュール配置ではモジュール境界列が供給の縦幹線になる (機械が
+	// 置かれない列のため)。固定トランク列はモジュール内部を貫き機械と
+	// 重なるため、供給経路の誘導として機能しない。
+	const trunkCols: ReadonlySet<number> =
+		options.placement === "modules" ? new Set([5, 29, 53, 78]) : TRUNK_COLS;
 	const channelCells = new Set<string>();
-	for (const tx of TRUNK_COLS) {
+	for (const tx of options.placement === "modules" ? [] : trunkCols) {
 		for (let y = 0; y < PLOT_HEIGHT; y++) channelCells.add(key(tx, y));
 	}
 	for (const inst of instances) {
@@ -2105,29 +3463,169 @@ export function buildGoalLayout(plan: ProductionPlan, options: GoalBuildOptions 
 		stash,
 		softRect: sx1 >= sx0 ? { x0: Math.max(0, sx0 - 3), y0: Math.max(0, sy0 - 3), x1: Math.min(PLOT_WIDTH - 1, sx1 + 3), y1: Math.min(PLOT_HEIGHT - 1, sy1 + 3) } : null,
 		channelCells,
+		trunkCols,
+		routeOrder: options.routeOrder,
+		deadlineAt: options.deadlineMs !== undefined ? buildStartedAt + options.deadlineMs : undefined,
 	};
+
+	// 段間リンクの生産者を実位置の距離で割り当て直す。リンク生成時は
+	// 配置が未定のためリスト順で結ばれており、遠い生産者と近い生産者が
+	// 交差して配線を塞ぐことがある。流量ごとの生産者スロット集合は
+	// 保存するので流量会計は変わらない。
+	// ただし植物ループの種・植物リンクは対象外にする。buildLinks が
+	// 採種機ごとに独立組 (戻り+正味) として結線しており、距離で
+	// 割り当て直すとその組が崩れて倍化カスケードに戻る。
+	if (options.placement === "bands" || options.placement === "lattice" || options.placement === "columns" || options.placement === "rows" || options.placement === "modules") {
+		const loopLinkItems = new Set<ItemId>();
+		for (const rp of plan.recipes) {
+			const loop = getPlantLoop(rp.recipe.producedItemId);
+			if (loop) {
+				loopLinkItems.add(loop.plantItem);
+				loopLinkItems.add(loop.seedItem);
+			}
+		}
+		const groups = new Map<string, GLink[]>();
+		for (const link of links) {
+			if (link.kind !== "stage" || !link.from || !link.to) continue;
+			if (loopLinkItems.has(link.item)) continue;
+			const k = `${link.item}:${link.flow}`;
+			const list = groups.get(k) ?? [];
+			list.push(link);
+			groups.set(k, list);
+		}
+		for (const list of groups.values()) {
+			if (list.length < 2) continue;
+			const producers = list.map((l) => l.from!);
+			const pairs: { link: GLink; producer: GInstance; dist: number }[] = [];
+			for (const link of list) {
+				for (const producer of producers) {
+					const dx = producer.x + producer.w / 2 - (link.to!.x + link.to!.w / 2);
+					const dy = producer.y + producer.h / 2 - (link.to!.y + link.to!.h / 2);
+					pairs.push({ link, producer, dist: dx * dx + dy * dy });
+				}
+			}
+			pairs.sort((a, b) => a.dist - b.dist);
+			const usedLinks = new Set<GLink>();
+			const usedProducers = new Map<GInstance, number>();
+			const producerBudget = new Map<GInstance, number>();
+			for (const p of producers) producerBudget.set(p, (producerBudget.get(p) ?? 0) + 1);
+			for (const pair of pairs) {
+				if (usedLinks.has(pair.link)) continue;
+				if ((usedProducers.get(pair.producer) ?? 0) >= (producerBudget.get(pair.producer) ?? 0)) continue;
+				pair.link.from = pair.producer;
+				usedLinks.add(pair.link);
+				usedProducers.set(pair.producer, (usedProducers.get(pair.producer) ?? 0) + 1);
+			}
+		}
+	}
 
 	// 供給点の割り当ては消費者の実位置が決まった後に行う
 	assignSources(ctx, links);
 
 	// 第2フェーズ: 配線
-	routeAll(ctx, links);
+	yield* routeAll(ctx, links, options.routeMaxCost ?? 220, options.routeRetryMs);
 
 	// 配置完了後の生産者再割当て (未配線の段間リンクの生産者を、幾何に
 	// 合う同レシピの生産者と交換する。layout.ts と同じ理論)
-	reassignProducers(ctx, links, 220);
+	if (!overDeadline()) yield* reassignProducers(ctx, links, 700);
 
 	// 第3フェーズ: 機械の移動・回転と配線を一体で評価する局所改良
 	const improveMs = options.improveMs ?? Math.min(12000, Math.max(0, plan.totalMachines * 130));
-	if (improveMs > 0) improveLayout(ctx, instances, links, improveMs);
+	if (improveMs > 0) yield* improveLayout(ctx, instances, links, improveMs);
+	// 未配線が残る場合は、横移動の条件を変えて局所改良を再実行する。
+	// 同じ条件の再実行は同じ局所最適に戻るだけのため、seed で
+	// 受け入れる横移動をずらす。最良状態は各実行内で保持される。
+	for (let seed = 1; seed <= 2 && improveMs > 0 && !overDeadline(); seed++) {
+		const unrouted = links.filter((l) => !l.cells && (l.from?.placed ?? true) && (l.to?.placed ?? true)).length;
+		if (unrouted === 0 || unrouted > 3) break;
+		yield* improveLayout(ctx, instances, links, Math.round(improveMs * 0.6), seed);
+	}
 
 	// 改良後も未配線のリンクを、コスト上限を広げて最後にもう一度試す
+	let retryIndex = 0;
 	for (const l of links) {
-		if (!l.cells && (l.from?.placed ?? true) && (l.to?.placed ?? true)) tryRouteLink(ctx, links, l, 700);
+		if (overDeadline()) break;
+		retryIndex++;
+		yield {
+			stage: "未配線リンク再試行",
+			detail: `${retryIndex}/${links.length}本`,
+			fraction: 0.85 + (0.05 * retryIndex) / Math.max(1, links.length),
+		};
+		if (!l.cells && (l.from?.placed ?? true) && (l.to?.placed ?? true)) {
+			yield* mapSteps(tryRouteLink(ctx, links, l, 2000), () => ({
+				stage: "未配線リンク再試行",
+				detail: `${retryIndex}/${links.length}本`,
+				fraction: 0.85 + (0.05 * retryIndex) / Math.max(1, links.length),
+			}));
+		}
+	}
+
+	// 改良後も残った未配線リンクへ、局所引き直しと生産者再割当てを
+	// もう一度掛ける。改良で機械が動いた後の幾何では、改良前に
+	// 駄目だった交換・引き直しが通ることがある。
+	for (let round = 0; round < 4 && !overDeadline(); round++) {
+		const failed = links.filter((l) => !l.cells && (l.from?.placed ?? true) && (l.to?.placed ?? true));
+		if (failed.length === 0) break;
+		let progressed = false;
+		// 供給リンクは未使用の供給点へ割り当て直して試す。最寄り割当てが
+		// チャネル競合で引けない場合でも、別の供給点からは引けることがある。
+		for (const f of failed) {
+			if (f.kind !== "supply" || !f.to) continue;
+			const unused = ctx.infra.sources
+				.filter(
+					(src) =>
+						src !== f.source &&
+						!links.some((l) => l !== f && l.source === src) &&
+						(src.item === null || src.item === f.item),
+				)
+				.sort(
+					(a, b) =>
+						Math.abs(a.port.x - f.to!.x) + Math.abs(a.port.y - f.to!.y) -
+						(Math.abs(b.port.x - f.to!.x) + Math.abs(b.port.y - f.to!.y)),
+				);
+			for (const src of unused) {
+				yield { stage: "未配線リンク再試行", detail: `供給点を変更して再試行・残り${failed.length}本`, fraction: 0.9 };
+				const old = f.source;
+				f.source = src;
+				if (yield* tryRouteLink(ctx, links, f, 2000)) {
+					src.item = f.item;
+					src.remaining = Math.max(0, src.remaining - f.flow);
+					progressed = true;
+					break;
+				}
+				f.source = old;
+			}
+		}
+		for (const f of failed) {
+			yield { stage: "未配線リンク再試行", detail: `局所引き直し${round + 1}/最大4回・残り${failed.length}本`, fraction: 0.9 };
+			if (yield* ripUpForLink(ctx, links, f, 2000)) progressed = true;
+		}
+		yield* reassignProducers(ctx, links, 2000);
+		for (const l of links) {
+			if (!l.cells && (l.from?.placed ?? true) && (l.to?.placed ?? true)) {
+				if (yield* tryRouteLink(ctx, links, l, 2000)) progressed = true;
+			}
+		}
+		const penalty = new Map<string, number>();
+		for (const f of links.filter((l) => !l.cells && (l.from?.placed ?? true) && (l.to?.placed ?? true))) {
+			yield { stage: "未配線リンク再試行", detail: `交渉型配線・残り${failed.length}本`, fraction: 0.9 };
+			if (yield* negotiatedRoute(ctx, links, f, 700, penalty)) progressed = true;
+		}
+		if (!progressed) break;
+	}
+
+	// 失敗リンクの当事者機械を移す救済
+	if (!overDeadline()) yield* relocateForFailed(ctx, instances, links);
+	for (const l of links) {
+		if (overDeadline()) break;
+		if (!l.cells && (l.from?.placed ?? true) && (l.to?.placed ?? true)) {
+			yield* tryRouteLink(ctx, links, l, 2000);
+		}
 	}
 
 	// 送電
-	const { pylons, uncovered } = placePower(grid, instances, stash);
+	const { pylons, uncovered } = yield* placePowerWithRescue(ctx, instances, links, stash, earlyPylons);
+	yield { stage: "仕上げ", fraction: 0.97 };
 
 	// 違反の集計 (旧ソルバーと同じ文言で、検証側の分類に乗せる)
 	const violations: string[] = [];
@@ -2168,12 +3666,67 @@ export function buildGoalLayout(plan: ProductionPlan, options: GoalBuildOptions 
 		violations.push(`送電範囲に収められない施設があります: ${label}`);
 	}
 
-	return assemble(plan, instances, links, ctx, infra, stash, pylons, violations);
+	yield { stage: "仕上げ", detail: "組み立て中", fraction: 0.98 };
+	return assemble(plan, instances, links, ctx, infra, stash, pylons, violations, options.hubPattern);
+}
+
+/** 施設の実占有マス数 (外接矩形ではなく外周で測る占有) */
+function occupiedArea(result: LayoutResult): number {
+	const cells = new Set<string>();
+	for (const pf of result.facilities) {
+		const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+		for (let dy = 0; dy < h; dy++) for (let dx = 0; dx < w; dx++) cells.add(key(pf.x + dx, pf.y + dy));
+	}
+	return cells.size;
+}
+
+/**
+ * 外周で囲んだ面積。施設セルの外側から到達できない空きセル (囲われた
+ * 空洞) も占有に数える。実占有だけだと、細長い腕で囲った大きな空洞が
+ * 無料になってしまい、外周サイズの目標とずれる。
+ */
+function hullArea(result: LayoutResult): number {
+	const cells = new Set<number>();
+	let minX = Infinity;
+	let minY = Infinity;
+	let maxX = -Infinity;
+	let maxY = -Infinity;
+	for (const pf of result.facilities) {
+		const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+		for (let dy = 0; dy < h; dy++) {
+			for (let dx = 0; dx < w; dx++) {
+				const x = pf.x + dx;
+				const y = pf.y + dy;
+				cells.add((y + 2) * 128 + (x + 2));
+				minX = Math.min(minX, x);
+				minY = Math.min(minY, y);
+				maxX = Math.max(maxX, x);
+				maxY = Math.max(maxY, y);
+			}
+		}
+	}
+	if (cells.size === 0) return 0;
+	const seen = new Set<number>();
+	const queue: [number, number][] = [[minX - 1, minY - 1]];
+	seen.add((minY + 1) * 128 + (minX + 1));
+	while (queue.length > 0) {
+		const [x, y] = queue.pop()!;
+		for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+			const nx = x + dx;
+			const ny = y + dy;
+			if (nx < minX - 1 || ny < minY - 1 || nx > maxX + 1 || ny > maxY + 1) continue;
+			const k = (ny + 2) * 128 + (nx + 2);
+			if (seen.has(k) || cells.has(k)) continue;
+			seen.add(k);
+			queue.push([nx, ny]);
+		}
+	}
+	return (maxX - minX + 3) * (maxY - minY + 3) - seen.size;
 }
 
 /** 完成 (厳密監査0件かつ区画内) か */
 function isComplete(result: LayoutResult): boolean {
-	return result.width <= PLOT_WIDTH && result.height <= PLOT_HEIGHT && auditLayout(result).length === 0;
+	return result.violations.length === 0 && result.width <= PLOT_WIDTH && result.height <= PLOT_HEIGHT && auditLayout(result).length === 0;
 }
 
 /**
@@ -2182,29 +3735,298 @@ function isComplete(result: LayoutResult): boolean {
  * 約数ラインも完成しない場合に限り、未完成の配置をそのまま返す
  * (呼び出し側で「未完成」と明示する前提)。
  */
-export function buildGoalLayoutWithFallback(plan: ProductionPlan): LayoutResult {
-	const full = buildGoalLayout(plan);
-	if (isComplete(full)) return full;
+/** 大規模ビルド (約数ラインへのフォールバック込み) を同期実行する (従来API) */
+export function buildGoalLayoutWithFallback(plan: ProductionPlan, hubPatternId?: HubPatternId): LayoutResult {
+	return runStepsSync(buildGoalLayoutWithFallbackSteps(plan, hubPatternId));
+}
+
+/**
+ * 大規模ビルドの入口 (進捗つき)。
+ *
+ * 進捗は候補全体を通した単調な割合で出す。再試行のたびに割合を
+ * 数え直す (リセットする) とバーが最初からやり直しに見えて終わりが
+ * 見えなくなるため、候補を先に確定し、各候補を想定時間の重みで
+ * 全体へ写す。表示は「候補 x/最大y件」とし、完成した候補で打ち切る
+ * 場合は残りを実行しないことが分かる形にする。候補内の配線再試行・
+ * 局所引き直しにも上限回数を併記する。
+ *
+ * 約数ライン候補はプランの署名で重複排除する。基本単位より小さい
+ * レートを指定しても planProduction は同じ基本単位プランを返すため、
+ * 署名が同じ候補を再計算しても決定的に同一結果しか得られず、
+ * 同じ計算を何度も繰り返す循環になっていた (大容量で顕著)。
+ *
+ * 全体にも計算時間の上限を置き、上限を超えたら残りの候補を試さず
+ * 指定レートの結果 (未完成なら未完成の診断つき) を返して必ず終わる。
+ */
+/** 大規模ビルド全体 (指定レート + 約数ライン候補) の計算時間上限 (ms) */
+const GOAL_BUILD_TOTAL_BUDGET_MS = 90_000;
+
+/** プランの同一性署名。機械構成・台数・稼働率・供給が同じなら同一プラン */
+function planSignature(plan: ProductionPlan): string {
+	const recipes = plan.recipes
+		.map((rp) => `${rp.recipe.machineId}:${rp.recipe.producedItemId}x${rp.count}@${rp.utilization.toFixed(6)}`)
+		.join("|");
+	const raw = plan.rawInputs.map((r) => `${r.item}@${r.rate.toFixed(6)}`).join("|");
+	return `${plan.targetItem}#${plan.totalMachines}#${recipes}#${raw}`;
+}
+
+export function* buildGoalLayoutWithFallbackSteps(plan: ProductionPlan, hubPatternId?: HubPatternId): ProgressSteps<LayoutResult> {
+	const startedAt = activeNow();
 	const requestedPerMin = plan.requestedRate * 60;
 	const unitPerMin = plan.unitRate * 60;
-	const ladder: number[] = [];
+	const fmtRate = (r: number): string => `${Math.round(r * 10) / 10}個/分`;
+
+	interface Candidate {
+		label: string;
+		plan: ProductionPlan;
+		options: GoalBuildOptions;
+		/** 進捗スライスの重み (想定秒数) */
+		weight: number;
+		/** 完成候補同士を比較して小さい方を選ぶグループ (正確レート) */
+		compareGroup?: string;
+		note?: string;
+	}
+	const candidates: Candidate[] = [];
+
+	// 指定レートちょうどの構成 (台数切り上げ・稼働率調整)。
+	// 基本単位が指定レートより大きい場合、釣り合い構成は指定の数倍の
+	// 出力・台数になり1区画で完成しないことがあるが、正確レート構成は
+	// 指定どおりの出力で完成しうる。完成候補同士は占有面積と施設数で
+	// 比較し、小さい方を返す (最初に完成した候補で打ち切らない)。
+	const exactPlan = planProductionExact(plan.targetItem, requestedPerMin);
+	if (planSignature(exactPlan) !== planSignature(plan)) {
+		const note =
+			`指定レート ${fmtRate(requestedPerMin)}ちょうどの構成です。` +
+			`釣り合い構成の基本単位は ${fmtRate(unitPerMin)}・${plan.totalMachines}台のため、` +
+			`台数を切り上げて一部機械の稼働率を下げ、指定レートに合わせています。`;
+		candidates.push(
+			{
+				label: `正確レート・行配置`,
+				plan: exactPlan,
+				options: {
+					hubPattern: hubPatternId,
+					improveMs: 3000,
+					deadlineMs: 12000,
+					placement: "rows",
+					bandGapX: 2,
+					bandGapY: 5,
+					bandOriginX: 6,
+					bandMaxX: 40,
+					bandStartY: 9,
+					routeOrder: "stage-first",
+					routeRetryMs: 8000,
+					routeMaxCost: 700,
+					coreX: 42,
+				},
+				weight: 6,
+				compareGroup: "exact",
+				note,
+			},
+			{
+				label: `正確レート・行配置 (狭幅)`,
+				plan: exactPlan,
+				options: {
+					hubPattern: hubPatternId,
+					improveMs: 0,
+					deadlineMs: 2500,
+					placement: "rows",
+					bandGapX: 3,
+					bandGapY: 4,
+					bandOriginX: 6,
+					bandMaxX: 52,
+					bandStartY: 7,
+					routeOrder: "stage-first",
+					routeRetryMs: 8000,
+					routeMaxCost: 700,
+					coreX: 54,
+				},
+				weight: 6,
+				compareGroup: "exact",
+				note,
+			},
+			{
+				label: `正確レート・帯配置`,
+				plan: exactPlan,
+				options: { hubPattern: hubPatternId, improveMs: 0, deadlineMs: 5000, placement: "bands", bandGapX: 4, bandGapY: 6, routeMaxCost: 700 },
+				weight: 3,
+				compareGroup: "exact",
+				note,
+			},
+		);
+	}
+
+	// 指定プラン本体。大規模ではモジュール分割配置を複数条件で試す。
+	if (plan.totalMachines >= 60) {
+		const moduleCount = Math.max(2, Math.round(plan.totalMachines / 32));
+		candidates.push(
+			{
+				label: `釣り合い構成・${moduleCount}モジュール配置 (供給優先)`,
+				plan,
+				options: {
+					hubPattern: hubPatternId,
+					placement: "modules",
+					bandOrder: moduleCount,
+					bandGapX: 3,
+					bandGapY: 4,
+					bandOriginX: 6,
+					bandMaxX: 77,
+					bandStartY: 7,
+					routeOrder: "supply-first",
+					routeRetryMs: 8000,
+					improveMs: 20000,
+					deadlineMs: 75000,
+					routeMaxCost: 700,
+				},
+				weight: 45,
+			},
+			{
+				label: `釣り合い構成・${moduleCount}モジュール配置 (広間隔)`,
+				plan,
+				options: {
+					hubPattern: hubPatternId,
+					placement: "modules",
+					bandOrder: moduleCount,
+					bandGapX: 2,
+					bandGapY: 5,
+					bandOriginX: 6,
+					bandMaxX: 77,
+					bandStartY: 7,
+					routeOrder: "supply-first",
+					routeRetryMs: 8000,
+					improveMs: 5000,
+					deadlineMs: 30000,
+					routeMaxCost: 700,
+				},
+				weight: 35,
+			},
+			{
+				label: `釣り合い構成・${moduleCount}モジュール配置`,
+				plan,
+				options: {
+					hubPattern: hubPatternId,
+					placement: "modules",
+					bandOrder: moduleCount,
+					bandGapX: 2,
+					bandGapY: 4,
+					bandOriginX: 6,
+					bandMaxX: 77,
+					bandStartY: 7,
+					routeOrder: "modules",
+					routeRetryMs: 8000,
+					improveMs: 5000,
+					deadlineMs: 30000,
+					routeMaxCost: 700,
+				},
+				weight: 35,
+			},
+		);
+	} else if (plan.totalMachines >= 32) {
+		candidates.push({
+			label: `釣り合い構成・行配置`,
+			plan,
+			options: {
+				hubPattern: hubPatternId,
+				placement: "rows",
+				bandGapX: 3,
+				bandGapY: 4,
+				bandOriginX: 6,
+				bandMaxX: 52,
+				bandStartY: 7,
+				routeOrder: "stage-first",
+				routeRetryMs: 8000,
+				improveMs: 5000,
+					deadlineMs: 30000,
+				routeMaxCost: 700,
+				coreX: 54,
+			},
+			weight: 20,
+		});
+	} else {
+		candidates.push({ label: `釣り合い構成`, plan, options: { hubPattern: hubPatternId }, weight: 15 });
+	}
+
+	// 約数ライン候補 (プラン署名で重複排除)
+	const ladderRates: number[] = [];
 	if (plan.balanced && plan.balancedScale > 1) {
-		for (let k = plan.balancedScale - 1; k >= 1; k--) ladder.push(unitPerMin * k);
+		for (let k = plan.balancedScale - 1; k >= 1; k--) ladderRates.push(unitPerMin * k);
 	}
 	for (const divisor of [2, 3, 4, 6]) {
 		const r = unitPerMin / divisor;
-		if (r > 0 && r < requestedPerMin - 1e-9 && !ladder.some((x) => Math.abs(x - r) < 1e-9)) ladder.push(r);
+		if (r > 0 && r < requestedPerMin - 1e-9 && !ladderRates.some((x) => Math.abs(x - r) < 1e-9)) ladderRates.push(r);
 	}
-	for (const rate of ladder) {
+	const seen = new Set([planSignature(plan), planSignature(exactPlan)]);
+	for (const rate of ladderRates) {
 		const sub = planProduction(plan.targetItem, rate);
-		const result = buildGoalLayout(sub);
+		const sig = planSignature(sub);
+		if (seen.has(sig)) continue;
+		seen.add(sig);
+		candidates.push({
+			label: `約数ライン ${fmtRate(rate)}`,
+			plan: sub,
+			options: { hubPattern: hubPatternId, improveMs: Math.min(12000, sub.totalMachines * 130) },
+			weight: 15,
+			note:
+				`指定レート ${fmtRate(requestedPerMin)}は1区画 (${PLOT_WIDTH}x${PLOT_HEIGHT}) に収まる完成形が得られませんでした。` +
+				`区画内に収まる ${fmtRate(rate)}の単位ラインを表示しています。指定レートには区画を分けるか、供給点を分けた複数ラインで構成してください。`,
+		});
+	}
+
+	const totalWeight = candidates.reduce((s, c) => s + c.weight, 0);
+	let weightDone = 0;
+	// 候補内の段階割合は前後することがあるため、全体割合は単調に保つ
+	let maxFraction = 0;
+	let bestIncomplete: LayoutResult | null = null;
+	let bestCompleteInGroup: { group: string; result: LayoutResult; note?: string } | null = null;
+
+	for (let i = 0; i < candidates.length; i++) {
+		const cand = candidates[i]!;
+		// 比較グループが終わったら、その中で最良の完成候補を返す
+		if (bestCompleteInGroup && cand.compareGroup !== bestCompleteInGroup.group) {
+			if (bestCompleteInGroup.note) bestCompleteInGroup.result.fallbackNote = bestCompleteInGroup.note;
+			return bestCompleteInGroup.result;
+		}
+		if (i > 0 && activeNow() - startedAt > GOAL_BUILD_TOTAL_BUDGET_MS) break;
+		const slice = (inner: number | undefined): number => {
+			const f = Math.min(0.99, (weightDone + cand.weight * Math.min(1, Math.max(0, inner ?? 0))) / totalWeight);
+			maxFraction = Math.max(maxFraction, f);
+			return maxFraction;
+		};
+		const candLabel = `候補 ${i + 1}/最大${candidates.length}件・${cand.label}`;
+		yield { stage: cand.label, detail: candLabel, fraction: slice(0) };
+		const result = yield* mapSteps(buildGoalLayoutSteps(cand.plan, cand.options), (p) => ({
+			stage: p.stage,
+			detail: `${candLabel}${p.detail ? `・${p.detail}` : ""}`,
+			fraction: slice(p.fraction),
+		}));
+		yield { stage: "監査", detail: `${candLabel}・完成判定中`, fraction: slice(0.99) };
+		weightDone += cand.weight;
 		if (isComplete(result)) {
-			const unrouted = full.violations.length;
-			result.fallbackNote =
-				`指定レート ${Math.round(requestedPerMin * 10) / 10}個/分は1区画 (${PLOT_WIDTH}x${PLOT_HEIGHT}) に収まる完成形が得られませんでした (未解決の問題 ${unrouted}件)。` +
-				`区画内に収まる ${Math.round(rate * 10) / 10}個/分の単位ラインを表示しています。指定レートには区画を分けるか、供給点を分けた複数ラインで構成してください。`;
+			if (cand.compareGroup) {
+				const prev = bestCompleteInGroup?.result;
+				if (
+					!prev ||
+					hullArea(result) < hullArea(prev) ||
+					(hullArea(result) === hullArea(prev) && occupiedArea(result) < occupiedArea(prev))
+				) {
+					bestCompleteInGroup = { group: cand.compareGroup, result, note: cand.note };
+				}
+				continue;
+			}
+			if (cand.note) result.fallbackNote = cand.note;
 			return result;
 		}
+		if (
+			!bestIncomplete ||
+			result.violations.length < bestIncomplete.violations.length ||
+			(result.violations.length === bestIncomplete.violations.length &&
+				result.width * result.height < bestIncomplete.width * bestIncomplete.height)
+		) {
+			bestIncomplete = result;
+		}
 	}
-	return full;
+	if (bestCompleteInGroup) {
+		if (bestCompleteInGroup.note) bestCompleteInGroup.result.fallbackNote = bestCompleteInGroup.note;
+		return bestCompleteInGroup.result;
+	}
+	return bestIncomplete ?? (yield* buildGoalLayoutSteps(plan, { hubPattern: hubPatternId }));
 }

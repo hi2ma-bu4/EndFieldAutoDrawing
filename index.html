@@ -2,7 +2,7 @@
 <html lang="ja">
 <head>
 	<meta charset="UTF-8">
-	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
 	<title>エンドフィールド ライン自動設計</title>
 	<style>
 		/* 配色はページ側で完結させる。OS/端末のダークモード設定で
@@ -14,7 +14,8 @@
 		body {
 			font-family: sans-serif;
 			margin: 0;
-			padding: 8px;
+			/* 下部はアプリのツールバーに隠れる分 (約1.5cm) の余白を取る */
+			padding: 8px 8px calc(72px + max(env(safe-area-inset-bottom, 0px), var(--bottom-padding, 0px)));
 			font-size: 14px;
 			color: #222;
 			background-color: #fff;
@@ -53,17 +54,20 @@
 
 		.controls {
 			display: flex;
-			flex-wrap: wrap;
-			gap: 6px;
+			flex-wrap: nowrap;
+			overflow-x: auto;
+			gap: 4px;
 			align-items: center;
-			margin-bottom: 8px;
+			margin-bottom: 6px;
+			padding-bottom: 2px;
 		}
+		.controls > * { flex: 0 0 auto; }
 
 		.controls select,
 		.controls input {
-			font-size: 14px;
-			padding: 6px;
-			max-width: 55vw;
+			font-size: 13px;
+			padding: 4px;
+			max-width: 38vw;
 		}
 
 		.controls input {
@@ -71,19 +75,19 @@
 		}
 
 		button {
-			font-size: 14px;
-			padding: 6px 12px;
+			font-size: 13px;
+			padding: 5px 10px;
 		}
 
 		.mode-tabs {
 			display: flex;
-			gap: 6px;
-			margin-bottom: 8px;
+			gap: 4px;
+			margin-bottom: 6px;
 		}
 
 		.mode-tabs button {
 			flex: 1;
-			padding: 8px;
+			padding: 5px;
 		}
 
 		.mode-tabs button.active {
@@ -92,17 +96,80 @@
 			border-color: #2563eb;
 		}
 
+		/* ---- 設計計算の進捗 ---- */
+		.design-progress {
+			margin-bottom: 8px;
+		}
+
+		.design-progress-label {
+			font-size: 12px;
+			color: #555;
+			margin: 2px 0 4px;
+			font-variant-numeric: tabular-nums;
+		}
+
+		.design-progress-track {
+			height: 8px;
+			background: #e5e7eb;
+			border-radius: 4px;
+			overflow: hidden;
+		}
+
+		.design-progress-fill {
+			height: 100%;
+			width: 0;
+			background: #2563eb;
+			border-radius: 4px;
+			transition: width 0.15s linear;
+		}
+
+		/* 割合が取れない段階では、位置が進むだけの表示にする */
+		.design-progress-fill.indeterminate {
+			width: 40%;
+			transition: none;
+			animation: design-progress-slide 1.2s ease-in-out infinite;
+		}
+
+		@keyframes design-progress-slide {
+			0% {
+				transform: translateX(-100%);
+			}
+
+			100% {
+				transform: translateX(250%);
+			}
+		}
+
+		@media (prefers-reduced-motion: reduce) {
+			.design-progress-fill {
+				transition: none;
+			}
+
+			.design-progress-fill.indeterminate {
+				animation: none;
+			}
+		}
+
 		#canvasContainer {
 			border: 1px solid #aaa;
-			background-color: #fff;
+			background-color: #e8e8e8;
 			overflow: auto;
-			max-width: 100%;
-			max-height: 60vh;
 		}
 
 		canvas {
+			display: block;
 			background-color: #f9f9f9;
-			touch-action: manipulation;
+			touch-action: none;
+		}
+
+		/* 盤面の周囲の余白。盤面ぴったりで固定すると、図面に重ねた
+		   フローUI (下部ツールバー・上部チップ) の下にある盤面端へ
+		   パンで到達できないため、四辺にパンできる余白を確保する。
+		   下余白はJSがフローUIの高さに合わせて --board-pad-bottom を更新する */
+		#canvasPad {
+			display: inline-block;
+			vertical-align: top;
+			padding: 56px 72px var(--board-pad-bottom, 132px);
 		}
 
 		table.stats,
@@ -144,84 +211,74 @@
 			padding-left: 20px;
 		}
 
-		/* ---- 手動編集 ---- */
-		.palette-group {
-			margin-bottom: 6px;
-		}
-
-		.palette-group .group-name {
-			font-size: 12px;
-			color: #555;
-			margin: 4px 0 2px;
-		}
-
-		.palette-buttons {
-			display: flex;
-			flex-wrap: wrap;
-			gap: 4px;
-		}
-
-		.palette-buttons button {
-			font-size: 13px;
-			padding: 6px 8px;
-		}
-
-		.palette-buttons button.armed {
-			background: #2563eb;
-			color: #fff;
-			border-color: #2563eb;
-		}
-
-		.edit-actions {
-			display: flex;
-			flex-wrap: wrap;
-			gap: 4px;
-			margin: 6px 0;
-		}
-
-		.edit-actions button {
-			font-size: 13px;
-			padding: 6px 8px;
-		}
-
-		#manualMessage {
-			min-height: 1.2em;
-			color: #b91c1c;
-			margin: 4px 0;
-		}
-
-		#selectedInfo {
-			margin: 4px 0;
-			color: #333;
-		}
-
-		#issueList {
-			margin: 4px 0;
-			padding-left: 20px;
-		}
-
-		#issueList li.error {
-			color: #b91c1c;
-		}
-
-		#issueList li.warning {
-			color: #b45309;
-		}
-
-		#ioText {
-			width: 100%;
+		/* ---- 自動設計・手動編集共通: 図面とボタンの一体化UI ----
+		   表示も操作も生成側と手動側で分けない。図面ステージ・上部の
+		   情報チップ・下部のフローツールバー・下の詳細情報は両モード共通で、
+		   パン・ズーム・選択の操作感も同じにする。
+		   ドラッグがページの引っ張って更新 (pull-to-refresh) に化けないよう、
+		   ルートからスクロール連鎖を止める */
+		html { overscroll-behavior: none; }
+		h1 { display: none; }
+		body { overscroll-behavior: none; }
+		#editorStage { position: relative; height: calc(100dvh - 168px); min-height: 420px; overscroll-behavior: none; touch-action: none; }
+		#canvasContainer { position: absolute; inset: 0; overscroll-behavior: none; touch-action: none; }
+		/* 状態表示は必要なときだけ出す小さなチップ。常時案内文で図面を隠さない */
+		#manualStatus {
 			box-sizing: border-box;
-			font-size: 12px;
-			font-family: monospace;
-			color: #222;
-			background-color: #fff;
+			position: absolute; top: 6px; left: 6px; max-width: calc(100% - 12px); z-index: 6;
+			background: rgba(255,255,255,.92); border: 1px solid #999; border-radius: 999px;
+			padding: 2px 10px; font-size: 12px; line-height: 1.5; pointer-events: none;
 		}
-
-		.grid-size input {
-			width: 56px;
-			font-size: 14px;
-			padding: 4px;
+		#manualStatus p { margin: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+		#manualStatus p:empty { display: none; }
+		#manualStatus:not(:has(p:not(:empty))) { display: none; }
+		#armedInfo, #selectedInfo { font-weight: bold; }
+		#highlightInfo { font-weight: bold; color: #c2410c; pointer-events: auto; cursor: pointer; }
+		.item-chip { font-size: 12px; padding: 2px 8px; border-radius: 999px; }
+		.item-chip.active { background: #ea580c; color: #fff; border-color: #ea580c; font-weight: bold; }
+		#manualMessage { color: #b91c1c; }
+		#manualMessage:empty { display: none; }
+		#checkSummary { pointer-events: auto; cursor: pointer; }
+		#checkSummary .err { color: #b91c1c; font-weight: bold; }
+		#checkSummary .warn-n { color: #b45309; font-weight: bold; }
+		#checkSummary .ok-n { color: #157347; font-weight: bold; }
+		/* フローUIの透明な帯が図面のタップを吸わないよう、パネル自体は
+		   透過させ、ボタンとパレットだけがタップを受ける */
+		#manualPanel { box-sizing: border-box; position: absolute; left: 6px; right: 6px; bottom: 6px; z-index: 6; pointer-events: none; }
+		#palette { background: rgba(255,255,255,.94); border: 1px solid #999; border-radius: 8px; padding: 4px; margin-bottom: 4px; pointer-events: auto; }
+		#palette[hidden] { display: none; }
+		.palette-tabs { display: flex; gap: 4px; margin-bottom: 4px; }
+		.palette-tabs button { flex: 1; min-height: 32px; font-size: 13px; font-weight: bold; padding: 2px; }
+		.palette-tabs button.active { background: #2563eb; color: #fff; border-color: #2563eb; }
+		.palette-buttons { display: flex; gap: 4px; overflow-x: auto; padding-bottom: 2px; -webkit-overflow-scrolling: touch; touch-action: pan-x; overscroll-behavior: contain; }
+		.palette-buttons button { flex: 0 0 auto; min-width: 80px; min-height: 40px; font-size: 13px; line-height: 1.25; padding: 3px 6px; }
+		.palette-buttons button.armed { background: #2563eb; color: #fff; border-color: #2563eb; font-weight: bold; }
+		.palette-group[hidden] { display: none; }
+		/* フローUIは図面の操作スペースを削らないよう必要最小限にする。
+		   ラベルは2文字以内に揃え、省略 (閉...) が起きない幅を確保する */
+		#editToolbar {
+			display: flex; gap: 4px; box-sizing: border-box;
+			/* 帯状の背景で図面を隠さない。ボタン自体だけに背景を付ける */
+			background: transparent; border: none; padding: 0; box-shadow: none;
 		}
+		#editToolbar button { flex: 0 1 48px; min-width: 0; min-height: 36px; background: rgba(255,255,255,.94); box-shadow: 0 1px 4px rgba(0,0,0,.2); font-size: 13px; font-weight: bold; padding: 2px 0; white-space: nowrap; pointer-events: auto; }
+		#editToolbar button[hidden] { display: none; }
+		#editToolbar button.danger { color: #b91c1c; border-color: #b91c1c; }
+		#editToolbar button.toggled { background: #b91c1c; color: #fff; border-color: #b91c1c; }
+		#rangeButton.toggled { background: #2563eb; border-color: #2563eb; }
+		#editToolbar button:disabled { opacity: .35; }
+		/* 拡大も他のボタンと同じ大きさ。自動側で1個だけ巨大化させない */
+		#editToolbar #zoomButton { flex: 0 1 48px; }
+		.edit-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+		.edit-actions button { min-height: 36px; font-size: 13px; padding: 4px 10px; }
+		details.manual-more { margin-top: 10px; border-top: 1px solid #ccc; padding-top: 6px; }
+		details.manual-more summary { font-size: 15px; font-weight: bold; padding: 10px 0; cursor: pointer; }
+		#issueList { margin: 4px 0; padding-left: 20px; }
+		#issueList li { padding: 8px 0; }
+		#issueList li.error { color: #b91c1c; }
+		#issueList li.warning { color: #b45309; }
+		#ioText { width: 100%; box-sizing: border-box; font-size: 12px; font-family: monospace; color: #222; background-color: #fff; }
+		.grid-size input { width: 64px; font-size: 16px; padding: 8px; }
 	</style>
 	<script src="./dist/index.js" type="module"></script>
 </head>
@@ -237,36 +294,55 @@
 			<label>目標 <select id="targetItem"></select></label>
 			<label><input id="rateInput" type="number" value="6" min="1" step="1"> 個/分</label>
 			<button id="designButton" type="button">設計する</button>
+			<label>倉庫連結ハブ <select id="hubPattern"></select></label>
 			<button id="toManualButton" type="button">この設計を手動で編集</button>
 		</div>
-		<div id="summary"></div>
+		<div id="designProgress" class="design-progress" role="progressbar" aria-label="設計計算の進捗" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+			<div id="designProgressLabel" class="design-progress-label">設計を計算中…</div>
+			<div class="design-progress-track">
+				<div id="designProgressFill" class="design-progress-fill"></div>
+			</div>
+		</div>
 	</div>
 
-	<div id="manualPanel" hidden>
-		<div id="palette"></div>
-		<p id="armedInfo"></p>
-		<div class="edit-actions">
-			<button id="rotateArmedButton" type="button">回転（配置予定）</button>
-			<button id="patternArmedButton" type="button">パターン切替（配置予定）</button>
-			<button id="disarmButton" type="button">配置をやめる</button>
+	<div id="editorStage">
+		<div id="canvasContainer">
+			<div id="canvasPad"><canvas id="mapCanvas"></canvas></div>
 		</div>
-		<p id="selectedInfo">施設をタップすると選択できます。選択中に空きマスをタップすると移動します。</p>
-		<div class="edit-actions">
-			<button id="rotateSelectedButton" type="button">回転（選択中）</button>
-			<button id="patternSelectedButton" type="button">パターン切替（選択中）</button>
-			<button id="deleteSelectedButton" type="button">削除（選択中）</button>
-			<button id="deselectButton" type="button">選択解除</button>
+		<div id="manualStatus">
+			<p id="armedInfo"></p>
+			<p id="selectedInfo"></p>
+			<p id="highlightInfo" title="タップで経路ハイライトを解除"></p>
+			<p id="checkSummary" title="タップで問題箇所へ移動"></p>
+			<p id="manualMessage"></p>
 		</div>
+		<div id="manualPanel">
+			<div id="palette"></div>
+			<div id="editToolbar">
+				<button id="paletteButton" type="button">施設</button>
+				<button id="undoButton" type="button">戻す</button>
+				<button id="rotateButton" type="button">回転</button>
+				<button id="patternButton" type="button">形</button>
+				<button id="rangeButton" type="button">範囲</button>
+				<button id="duplicateButton" type="button">複製</button>
+				<button id="eraseButton" type="button">収納</button>
+				<button id="zoomButton" type="button">拡大</button>
+				<button id="disarmButton" type="button">解除</button>
+			</div>
+		</div>
+	</div>
+	<details id="manualMore" class="manual-more">
+		<summary>詳細情報・問題の一覧</summary>
+		<div id="summary"></div>
+		<div id="layoutSummary"></div>
+		<ul id="issueList"></ul>
+		<div id="manualOnly">
 		<div class="controls grid-size">
 			<label>幅 <input id="gridWInput" type="number" value="40" min="1" max="200"></label>
 			<label>高さ <input id="gridHInput" type="number" value="40" min="1" max="200"></label>
 			<button id="gridApplyButton" type="button">グリッド変更</button>
 			<button id="clearAllButton" type="button">全消去</button>
 		</div>
-		<p id="manualMessage"></p>
-		<h2>整合性チェック</h2>
-		<p id="checkSummary"></p>
-		<ul id="issueList"></ul>
 		<h2>Export / Import</h2>
 		<div class="edit-actions">
 			<button id="exportButton" type="button">Export（JSON生成）</button>
@@ -275,11 +351,7 @@
 			<button id="importButton" type="button">Import（復元）</button>
 		</div>
 		<textarea id="ioText" rows="8" placeholder="ここに配置JSONが表示されます。Importする場合はJSONを貼り付けてください。"></textarea>
-		<p id="layoutSummary"></p>
-	</div>
-
-	<div id="canvasContainer">
-		<canvas id="mapCanvas"></canvas>
-	</div>
+		</div>
+	</details>
 </body>
 </html>

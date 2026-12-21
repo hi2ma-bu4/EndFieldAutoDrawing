@@ -54,14 +54,21 @@
  * 速い機械同士の合流禁止 (合流自体をしない)、機械同士の直接接続禁止
  * (間に最低1マスのコンベア)。
  *
- * 多スタート探索 (buildLayoutOptimized):
- * - 上記の決定的ビルドをベースラインとし、配置順・候補ピック・外接重み・
- *   高さ重み・核心位置・送電タイミング・供給方式 (トランク/Dijkstra)・
- *   トランク列の優先・供給スロットの処理順・原料機械の深さバイアスを変えた
- *   試行を、試行回数と時間予算の上限内で競わせる。評価は厳密監査
+ * 構成的ビルド (buildLayoutOptimized → buildLayoutConstructive, 2026-12-07):
+ * - 旧来の多スタート探索 (パラメータ族 + 乱数試行を試行回数と時間予算で
+ *   競わせる) は廃止した。実測で、結果が実行環境の速度とシードに強く
+ *   依存していた (中容量: シード変更だけで決定的ビルド並みに劣化。
+ *   鋼: 単一ビルド自体が時間予算を超え探索が一切働かない。サンドリーフ:
+ *   局所探索の時間予算 1.5秒→6秒でデッド 150→99 と品質が予算に比例)。
+ *   「予算を増やせば良くなる」方式そのものが誤りというユーザーの指摘に
+ *   よる転換。現在の生成は決定的な構成手順のみで組み立てる:
+ *   原則の異なる2つの構成 (既定 / フロー優先) を乱数なしで作り、
+ *   監査NGなら監査が指す未供給の機械だけを動かす決定的な修復を行い、
+ *   最後に機械の移動・回転による改良を、時間予算ではなく収束と
+ *   評価件数の上限で打ち切る有限パスとして行う。評価は厳密監査
  *   (src/audit.ts) の問題数を必須条件とし、デッドスペース (生産施設のみを
  *   占有と数える) → 供給+搬入のベルト長 → 面積 → ベルト以外の施設数 →
- *   ベルト総数の辞書式。
+ *   ベルト総数の辞書式 (scoreLayout)。
  * - 候補生成は帯の重ね配置を含む: 消費者の横に隙間 0〜2・行の重なり全域、
  *   および配置済み機械全般の左右に同じ行・底辺揃えで並べる候補を生成する。
  *   候補総数が増えたため、ショートリストは出自 (ポート整列/真上/横/帯)
@@ -111,13 +118,16 @@
  *   機械に届くため) で、18幅では構造的に 2基になる。目標の面積 340・
  *   施設 90・送電 1基には届いていない。
  *
- * 局所探索フェーズ (2026-12-06, localSearchLayout):
- * - 多スタートの勝者を起点に、機械1台の移動・回転と2台の位置交換で
- *   帯共有型への移行を試みる。評価は全機械ピンの再ビルド + scoreLayout
- *   の厳密改善のみを受理し、厳密監査をゲートにする。実測では勝者
- *   (345) のクラスタが満杯のため帯内移動は重なりで剪定され、改善は
- *   出なかった。ただし多スタートの別試行からは施設 103・送電1基への
- *   改善が観測されており、起点依存である。
+ * 局所探索フェーズ (localSearchLayout):
+ * - 構成的ビルドの改良フェーズとして、起点の配置から機械1台の移動・
+ *   回転と2台の位置交換で帯共有型への移行を試みる。評価は全機械ピン
+ *   の再ビルド + scoreLayout の厳密改善のみを受理し、厳密監査を
+ *   ゲートにする。2026-12-07 の構成化で決定的モード (終了条件は
+ *   収束と評価件数の上限のみ) が標準になった。なおピン照合は
+ *   (machineId, index) だけでは同一機械種を複数レシピが使うプラン
+ *   (鋼など) でインスタンスを取り違え、再ビルドが起点を再現しない
+ *   バグがあったため、生産アイテムまで含めたキーに修正した
+ *   (修正後は全ケースで再現が完全一致することを確認済み)。
  * - ニアミス修復: 監査NGだが施設・供給の良い試行 (実測で施設 85〜91・
  *   供給 65〜75) も別枠で追跡し、供給の落ちた機械を最優先で動かす
  *   修復探索をかける。実測で [2,200,65,368] -> [0,177,76,345] の修復
@@ -154,14 +164,15 @@
  *   先頭にあり、時間予算 (2.5秒) を単独で食い潰していた。乱数列と
  *   設定の対応は生成順で固定したまま、実行順だけを実測の優先度で
  *   並べ替えた (速く良いトランク+rawLast 族を先頭へ)。
- * - 現在の到達点 (検証ターゲット、出荷デフォルト、2026-12-06 実測):
+ * - 現在の到達点 (検証ターゲット、出荷デフォルト、2026-12-07 実測):
  *   面積 345 (15x23)・デッドスペース 177 (生産施設のみを占有と数える
- *   定義。ユーザー 159)・供給+搬入 78 (ユーザー 63)・施設 99
+ *   定義。ユーザー 159)・供給+搬入 80 (ユーザー 63)・施設 99
  *   (非ベルト 15・ベルト 84。ユーザー 79)・送電 2基・監査 0件。
- *   出荷デフォルトは 3回連続で同一結果 (種固定のため安定)。
- *   目標 (面積 340・施設 90・送電 1基) には届いていない。
- *   決定的ビルドとスイープ全45ケースは従来と完全一致 (59件) を
- *   維持し、改善は探索側の到達可能域の拡大として得ている。
+ *   構成的ビルドで決定的に (同一入力→同一配置) 到達する。旧探索の
+ *   最良到達点 (面積 345・デッド 177・供給+搬入 78・施設 99) と
+ *   実質同等。目標 (面積 340・施設 90・送電 1基) には届いていない:
+ *   残る差は配置幾何そのもの (帯の重なりと幅) にあり、物量では
+ *   解決しないことが旧探索の実測でも示されている。
  */
 import {
 	AGREEMENT_CORE,
@@ -183,10 +194,14 @@ import {
 } from "./data";
 import { rotateDirection, rotatePort } from "./utils";
 import { auditLayout } from "./audit";
-import { getPlantLoop, type ProductionPlan } from "./engine";
-import { buildGoalLayoutWithFallback, isGoalScale } from "./goalbuild";
+import { getPlantLoop, planProductionExact, type ProductionPlan } from "./engine";
+import { buildGoalLayoutWithFallbackSteps, isGoalScale } from "./goalbuild";
+import { buildBusLayout, isBusPlan } from "./busbuild";
+import { completeFixedHub, hubPattern, type HubPatternId } from "./hub";
+import { activeNow, mapSteps, runStepsSync, type DesignProgress, type ProgressSteps } from "./progress";
 import {
 	BRIDGE_COST,
+	BRIDGE_FLAG,
 	BRIDGE_SELECT_EXTRA,
 	DIR_DELTA,
 	OPPOSITE,
@@ -196,7 +211,7 @@ import {
 	TURN_RIGHT,
 	monotoneMatch,
 	searchRoute,
-	selectBestRoute,
+	selectBestRouteSteps,
 	type EnterCell,
 } from "./router";
 
@@ -254,16 +269,20 @@ export interface LayoutResult {
 	 * 代替として返す場合の注記 (goalbuild のフォールバック用)。
 	 */
 	fallbackNote?: string;
+	/** 倉庫連結ハブのマップ別パターン (未指定は武陵城・自由配置として監査) */
+	hubPattern?: HubPatternId;
 }
 
 /* ------------------------------------------------------------------ */
 /* 占有マップ                                                          */
 /* ------------------------------------------------------------------ */
 
-const key = (x: number, y: number): string => `${x},${y}`;
+// セルキーは数値化する (文字列生成が配線探索の支配的コストだったため)。
+// 座標は数百セル程度に収まる前提で、±4096 の範囲では単射になる。
+const key = (x: number, y: number): number => (x + 4096) * 8192 + (y + 4096);
 
 class Occupancy {
-	private cells = new Map<string, string>();
+	private cells = new Map<number, string>();
 
 	clone(): Occupancy {
 		const o = new Occupancy();
@@ -308,7 +327,7 @@ class Occupancy {
 		return this.cells.get(key(x, y));
 	}
 
-	entries(): IterableIterator<[string, string]> {
+	entries(): IterableIterator<[number, string]> {
 		return this.cells.entries();
 	}
 }
@@ -445,14 +464,14 @@ function routeCells(occ: Occupancy, startX: number, startY: number, startDir: Di
 			let cost = 1;
 			if (interior && x >= interior.x0 && x <= interior.x1 && y >= interior.y0 && y <= interior.y1) cost += interiorPenalty;
 			if (soft && (x < soft.x0 || x > soft.x1 || y < soft.y0 || y > soft.y1)) cost += outsidePenalty;
-			return { cost, bridge: false };
+			return cost;
 		}
-		if (opts.freeOnly) return null;
-		if (label.startsWith("belt-v") && (travelDir === "left" || travelDir === "right")) return { cost: BRIDGE_COST, bridge: true };
-		if (label.startsWith("belt-h") && (travelDir === "top" || travelDir === "bottom")) return { cost: BRIDGE_COST, bridge: true };
+		if (opts.freeOnly) return -1;
+		if (label.startsWith("belt-v") && (travelDir === "left" || travelDir === "right")) return BRIDGE_COST + BRIDGE_FLAG;
+		if (label.startsWith("belt-h") && (travelDir === "top" || travelDir === "bottom")) return BRIDGE_COST + BRIDGE_FLAG;
 		// ターンベルト (belt-t) は跨げない: ブリッジは2本の直進フローの交差専用であり、
 		// セル内で折れる流れはブリッジに置き換えた時点で壊れてしまうため、迂回させる。
-		return null;
+		return -1;
 	};
 
 	const res = searchRoute(enter, startX, startY, startDir, goalX, goalY, goalDir, {
@@ -537,6 +556,15 @@ function recipeRate(recipe: Recipe): number {
 export interface LayoutOptions {
 	/** 候補ピックと配置順シャッフルに使う乱数 */
 	rng?: () => number;
+	/**
+	 * インスタンスキー (machineId#index#生産アイテム) → 候補順位の上書き。
+	 * 指定したインスタンスは、評価済み候補の最良 (順位0) ではなく
+	 * 指定順位の候補を選ぶ。構成的ビルドのバックトラック用: 完成した
+	 * 配置で供給/段間リンクが落ちた機械について、その配置判断だけを
+	 * 次善候補に差し替えて再構成する。候補列挙は幾何から決まる有限個
+	 * であり、順位の範囲も呼び出し側で bound する。
+	 */
+	candidateRanks?: ReadonlyMap<string, number>;
 	/** 候補評価の上位この件数の中から rng で1つ選ぶ (1 = 最良選択) */
 	pickTopK?: number;
 	/** 配置評価における機械外接拡大への重み (既定 0.3) */
@@ -730,18 +758,51 @@ export interface LayoutOptions {
 export interface MachinePin {
 	machineId: string;
 	index: number;
+	/**
+	 * そのインスタンスのレシピが生産するアイテム。同一の機械種を複数の
+	 * レシピが使うプラン (鋼の粉砕機・製錬炉など) では (machineId, index)
+	 * だけではインスタンスを一意に特定できないため、ピンの照合には
+	 * この値も使う。未指定なら従来どおり (machineId, index) で照合する。
+	 */
+	itemId?: ItemId;
 	x: number;
 	y: number;
 	rotation: Rotation;
 }
 
+/** ピン指定からインスタンスに対応するものを探す (itemId 指定時は生産アイテムまで一致を要求する) */
+function matchPin(pins: readonly MachinePin[] | undefined, inst: MachineInstance): MachinePin | undefined {
+	return (pins ?? []).find(
+		(p) => p.machineId === inst.recipe.machineId && p.index === inst.index && (p.itemId === undefined || p.itemId === inst.recipe.producedItemId),
+	);
+}
+
+/** 配置・配線を最後まで同期実行する (従来API)。実体は buildLayoutSteps */
 export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): LayoutResult {
+	return runStepsSync(buildLayoutSteps(plan, options));
+}
+
+/**
+ * 配置・配線の本体。候補評価1件・配線1本などの区切りで進捗を yield する
+ * ため、呼び出し側は途中で画面へ譲って進捗表示を描き直せる。計算の順序は
+ * 同期実行と同一であり、結果も変わらない。fraction はこの1回のビルド内での
+ * 割合で、段階ごとの配分 (配置0.45 / 供給0.15 / 搬入0.18 など) は実測の
+ * 処理時間比に基づく目安。件数の detail は実数。
+ */
+export function* buildLayoutSteps(plan: ProductionPlan, options: LayoutOptions = {}): ProgressSteps<LayoutResult> {
+	// 進捗表示用の現在位置。候補評価など深い場所からも同じ詳細を yield
+	// できるよう、段階が進むたびにここを更新して tick() で取り出す。
+	let progressStage = "機械配置";
+	let progressDetail = "";
+	let progressFraction = 0;
+	const tick = (): DesignProgress => ({ stage: progressStage, detail: progressDetail || undefined, fraction: progressFraction });
+	yield tick();
 	const violations: string[] = [];
 	const connections: ConnectionRecord[] = [];
 	const facilities: PlacedFacility[] = [];
 	const occ = new Occupancy();
 	/** ベルトセル -> 配置済みベルト施設 (ブリッジ化用) */
-	const beltAt = new Map<string, PlacedFacility>();
+	const beltAt = new Map<number, PlacedFacility>();
 	/** 接続ごとの使用セル (ブリッジのバラしでベルト数を数え直すため) */
 	const connectionCells = new Map<ConnectionRecord, { x: number; y: number }[]>();
 
@@ -763,7 +824,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 				w: machine.w,
 				h: machine.h,
 				rotation: 0,
-				utilization: rp.utilization,
+				utilization: rp.utilizations?.[i] ?? rp.utilization,
 				surplusRate: rp.surplusRate,
 			});
 		}
@@ -899,7 +960,20 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		 * 需要スロット列と供給スロット列を先頭から突き合わせてリンクを作る。
 		 * 余ったスロットは残量を減らした形で返す (呼び出し側でプールに戻す)。
 		 */
-		const matchSlots = (ds: Slot[], ss: Slot[], item: ItemId): { remDemands: Slot[]; remSupplies: Slot[] } => {
+		const matchSlots = (dsIn: Slot[], ssIn: Slot[], item: ItemId): { remDemands: Slot[]; remSupplies: Slot[] } => {
+			// 同量スロット同士を先に突き合わせる。逐次マッチングだけだと
+			// 端数スロットが後続の同量スロットを割り、1つの需要が複数
+			// ポートに分散して入力ポート容量を断片化させる。
+			const ds = [...dsIn];
+			const ss = [...ssIn];
+			for (let di = 0; di < ds.length; di++) {
+				const si = ss.findIndex((s) => Math.abs(s.flow - ds[di]!.flow) < 1e-9);
+				if (si < 0) continue;
+				flowLinks.push({ producer: ss[si]!.inst, consumer: ds[di]!.inst, item, flow: ds[di]!.flow });
+				ds.splice(di, 1);
+				ss.splice(si, 1);
+				di--;
+			}
 			let di = 0;
 			let si = 0;
 			let dRem = ds[0]?.flow ?? 0;
@@ -1057,7 +1131,8 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		let maxY = -Infinity;
 		for (const [k, lbl] of occ.entries()) {
 			if (lbl === "reserve" || lbl === "pocket") continue;
-			const [x, y] = k.split(",").map(Number) as [number, number];
+			const x = Math.floor(k / 8192) - 4096;
+			const y = (k % 8192) - 4096;
 			minX = Math.min(minX, x);
 			minY = Math.min(minY, y);
 			maxX = Math.max(maxX, x);
@@ -1166,11 +1241,11 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 	 * 成功したら { plan, fromPort, toPort }、失敗したら null。
 	 * ポート使用量は呼び出し側で管理する (この関数は portFlow を見て候補を絞るだけ)。
 	 */
-	const routeMachineLink = (
+	const routeMachineLink = function* (
 		target: Occupancy,
 		link: FlowLink,
 		extra?: { interiorRect?: RouteOpts["interiorRect"]; interiorPenalty?: number },
-	): { plan: RoutePlan; fromPort: GlobalPortInfo; toPort: GlobalPortInfo } | null => {
+	): ProgressSteps<{ plan: RoutePlan; fromPort: GlobalPortInfo; toPort: GlobalPortInfo } | null> {
 		const outs = outPortsOf(link.producer).filter((p) => portAvailable(link.producer, "out", p, link.flow));
 		const ins = inPortsOf(link.consumer).filter((p) => portAvailable(link.consumer, "in", p, link.flow));
 		const bounds = clusterBounds(8);
@@ -1202,10 +1277,13 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		 * 最良以上になったペアは枝刈りする。選択の機械は共有ルーター
 		 * (router.ts) の selectBestRoute に寄せる。
 		 */
-		const best = selectBestRoute<{ fp: GlobalPortInfo; tp: GlobalPortInfo }, RoutePlan>(
-			pairs.map(({ fp, tp, manhattan, penalty }) => ({ value: { fp, tp }, lowerBound: manhattan + penalty, penalty })),
-			(c) => routePorts(target, c.value.fp, c.value.tp, { bounds, interiorRect: extra?.interiorRect ?? null, interiorPenalty: extra?.interiorPenalty ?? 0 }),
-			{ maxTries: PORT_PAIR_TRIES },
+		const best = yield* mapSteps(
+			selectBestRouteSteps<{ fp: GlobalPortInfo; tp: GlobalPortInfo }, RoutePlan>(
+				pairs.map(({ fp, tp, manhattan, penalty }) => ({ value: { fp, tp }, lowerBound: manhattan + penalty, penalty })),
+				(c) => routePorts(target, c.value.fp, c.value.tp, { bounds, interiorRect: extra?.interiorRect ?? null, interiorPenalty: extra?.interiorPenalty ?? 0 }),
+				{ maxTries: PORT_PAIR_TRIES },
+			),
+			() => tick(),
 		);
 		return best ? { plan: best.route, fromPort: best.candidate.value.fp, toPort: best.candidate.value.tp } : null;
 	};
@@ -1301,7 +1379,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		for (const inst of instances.filter((i) => i.stage === 0)) {
 			// 固定配置 (局所探索用): 段0機械もピン指定があればその位置に置く。
 			// 置けない場合は通常の横一列配置へフォールバックする。
-			const pin0 = (options.pinMachines ?? []).find((p) => p.machineId === inst.recipe.machineId && p.index === inst.index);
+			const pin0 = matchPin(options.pinMachines, inst);
 			if (pin0) {
 				const m0 = getMachine(inst.recipe.machineId);
 				const d0 = rotatedDims(m0.w, m0.h, pin0.rotation);
@@ -1395,7 +1473,13 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 	/** 候補位置で inst を評価する。リンク全件が引ければ総コスト、無理なら null */
 	// costCeiling: 既知の最良コスト。リンク費用の累積がこれを超えた候補は
 	// 最良になり得ない (コストの全項は非負) ため評価を打ち切る (分枝限定)
-	const evaluateCandidate = (inst: MachineInstance, x: number, y: number, rotation: Rotation, costCeiling = Infinity): { cost: number; routed: { link: FlowLink; r: { plan: RoutePlan; fromPort: GlobalPortInfo; toPort: GlobalPortInfo } }[] } | null => {
+	const evaluateCandidate = function* (
+		inst: MachineInstance,
+		x: number,
+		y: number,
+		rotation: Rotation,
+		costCeiling = Infinity,
+	): ProgressSteps<{ cost: number; routed: { link: FlowLink; r: { plan: RoutePlan; fromPort: GlobalPortInfo; toPort: GlobalPortInfo } }[] } | null> {
 		const machine = getMachine(inst.recipe.machineId);
 		const dims = rotatedDims(machine.w, machine.h, rotation);
 		if (!occ.isFree(x, y, dims.w, dims.h)) return null;
@@ -1546,6 +1630,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		const usedOut = new Map<string, number>();
 		const usedIn = new Map<MachineInstance, Map<string, number>>();
 		for (const link of sorted) {
+			yield tick();
 			// ポート可用性を trial 用にチェックするラッパ
 			const outs = outPortsOf(inst).filter((p) => portAvailable(inst, "out", p, link.flow) && (usedOut.get(portKey(p)) ?? 0) + link.flow <= BELT_RATE + 1e-9);
 			const ins = inPortsOf(link.consumer).filter((p) => {
@@ -1579,6 +1664,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 			// する局所境界に絞る (評価は候補を絞るための濾過であり、配置の
 			// 実現可能性の証明は最終ルーティングと厳密監査が行う)。
 			for (const { fp, tp, fx, fy, tx, ty } of pairs.slice(0, PORT_PAIR_TRIES)) {
+				yield tick();
 				const bounds = {
 					minX: Math.min(fx, tx) - 8,
 					maxX: Math.max(fx, tx) + 8,
@@ -1627,7 +1713,8 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 			let by1 = -Infinity;
 			for (const [k, lbl] of trial.entries()) {
 				if (lbl === "reserve" || lbl === "pocket") continue;
-				const [cx, cy] = k.split(",").map(Number) as [number, number];
+				const cx = Math.floor(k / 8192) - 4096;
+				const cy = (k % 8192) - 4096;
 				if (cx < bx0) bx0 = cx;
 				if (cy < by0) by0 = cy;
 				if (cx > bx1) bx1 = cx;
@@ -1643,7 +1730,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 					if (lbl === undefined || lbl === "reserve" || lbl === "pocket") return true;
 					return lbl.startsWith("belt-v") || lbl.startsWith("belt-h");
 				};
-				const visited = new Set<string>();
+				const visited = new Set<number>();
 				const queue: { x: number; y: number }[] = [];
 				const seedCell = (cx: number, cy: number): void => {
 					const k = key(cx, cy);
@@ -1894,9 +1981,11 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 	};
 
 	/** 評価済み候補から1つ選ぶ。pickTopK > 1 のときは上位から rng で選ぶ (多スタート探索用) */
-	const pickEvaluated = (list: { cost: number; x: number; y: number; rotation: Rotation }[]): { cost: number; x: number; y: number; rotation: Rotation } | null => {
+	const pickEvaluated = (list: { cost: number; x: number; y: number; rotation: Rotation }[], rank?: number): { cost: number; x: number; y: number; rotation: Rotation } | null => {
 		if (list.length === 0) return null;
 		const sorted = [...list].sort((a, b) => a.cost - b.cost);
+		// 候補順位の上書き (バックトラック用): 決定的に指定順位の候補を選ぶ
+		if (rank !== undefined) return sorted[Math.min(rank, sorted.length - 1)]!;
 		const k = Math.min(options.pickTopK ?? 1, sorted.length);
 		if (k <= 1 || !options.rng) return sorted[0]!;
 		const idx = Math.min(k - 1, Math.floor(Math.pow(options.rng(), 2) * k));
@@ -1956,11 +2045,17 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		const isPureRaw = (i: MachineInstance): boolean => i.recipe.ingredients.every((ing) => isRawItem(ing.itemId));
 		order.sort((a, b) => Number(isPureRaw(a)) - Number(isPureRaw(b)));
 	}
+	let orderIndex = 0;
 	for (const inst of order) {
+		progressStage = "機械配置";
+		progressDetail = `${placed.size}/${instances.length}台`;
+		progressFraction = order.length > 0 ? (0.45 * orderIndex) / order.length : 0.45;
+		yield tick();
+		orderIndex++;
 		// 固定配置 (局所探索用): 指定位置に置けるなら候補評価を飛ばして置く。
 		// 占有済み・直接隣接で置けない場合は通常の候補評価へフォールバックする。
 		// リンクの引き直しは通常配置と同じ手順で行う。
-		const pin = (options.pinMachines ?? []).find((p) => p.machineId === inst.recipe.machineId && p.index === inst.index);
+		const pin = matchPin(options.pinMachines, inst);
 		if (pin) {
 			const pinMachine = getMachine(inst.recipe.machineId);
 			const pinDims = rotatedDims(pinMachine.w, pinMachine.h, pin.rotation);
@@ -1973,7 +2068,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 					return da - db;
 				});
 				for (const link of pinSorted) {
-					const routed = routeMachineLink(occ, link);
+					const routed = yield* routeMachineLink(occ, link);
 					if (!routed) {
 						violations.push(`段間接続を配置できませんでした: ${link.item} (${link.producer.recipe.machineId} -> ${link.consumer.recipe.machineId})`);
 						continue;
@@ -2062,6 +2157,8 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		// ヒューリスティクス (楽観的な前面セル間距離) の上位だけでは
 		// 横・帯候補が本命のポート整列候補を押し出してしまうため、
 		// カテゴリごとの枠を保証してから残りを全体の上位で埋める
+		progressDetail = `${placed.size}/${instances.length}台・候補 ${candidates.length}件を評価中`;
+		yield tick();
 		const shortlistSize = options.shortlistSize ?? 128;
 		const byHeuristic = [...candidates].sort((a, b) => heuristic(a) - heuristic(b));
 		const quotas = new Map<number, number>([
@@ -2087,14 +2184,20 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		const shortlist = [...picked];
 		let ceiling = Infinity;
 		const evaluated: { cost: number; x: number; y: number; rotation: Rotation }[] = [];
+		let candidateIndex = 0;
 		for (const c of shortlist) {
-			const ev = evaluateCandidate(inst, c.x, c.y, c.rotation, ceiling);
+			candidateIndex++;
+			progressDetail = `${placed.size}/${instances.length}台・候補評価 ${candidateIndex}/${shortlist.length}件`;
+			progressFraction = order.length > 0 ? (0.45 * (orderIndex - 1 + candidateIndex / Math.max(1, shortlist.length))) / order.length : 0.45;
+			yield tick();
+			const ev = yield* evaluateCandidate(inst, c.x, c.y, c.rotation, ceiling);
 			if (ev) {
 				evaluated.push({ cost: ev.cost, x: c.x, y: c.y, rotation: c.rotation });
 				if (ev.cost < ceiling) ceiling = ev.cost;
 			}
 		}
-		let best: { cost: number; x: number; y: number; rotation: Rotation } | null = pickEvaluated(evaluated);
+		const rankOverride = options.candidateRanks?.get(instanceKey(inst.recipe.machineId, inst.index, inst.recipe.producedItemId));
+		let best: { cost: number; x: number; y: number; rotation: Rotation } | null = pickEvaluated(evaluated, rankOverride);
 		if (!best) {
 			// リトライ: 生成候補で見つからなければ、クラスタ周辺を走査して評価する
 			const bb2 = machineBBox();
@@ -2111,14 +2214,19 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 				}
 				scan.sort((a, b) => heuristic(a) - heuristic(b));
 				const evaluated2: { cost: number; x: number; y: number; rotation: Rotation }[] = [];
-				for (const c of scan.slice(0, 120)) {
-					const ev = evaluateCandidate(inst, c.x, c.y, c.rotation, ceiling);
+				const scanShortlist = scan.slice(0, 120);
+				let scanIndex = 0;
+				for (const c of scanShortlist) {
+					scanIndex++;
+					progressDetail = `${placed.size}/${instances.length}台・候補評価 ${scanIndex}/${scanShortlist.length}件`;
+					yield tick();
+					const ev = yield* evaluateCandidate(inst, c.x, c.y, c.rotation, ceiling);
 					if (ev) {
 						evaluated2.push({ cost: ev.cost, x: c.x, y: c.y, rotation: c.rotation });
 						if (ev.cost < ceiling) ceiling = ev.cost;
 					}
 				}
-				best = pickEvaluated(evaluated2);
+				best = pickEvaluated(evaluated2, rankOverride);
 			}
 		}
 		if (best) {
@@ -2131,7 +2239,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 				return da - db;
 			});
 			for (const link of sorted) {
-				const routed = routeMachineLink(occ, link);
+				const routed = yield* routeMachineLink(occ, link);
 				if (!routed) {
 					violations.push(`段間接続を配置できませんでした: ${link.item} (${link.producer.recipe.machineId} -> ${link.consumer.recipe.machineId})`);
 					continue;
@@ -2143,7 +2251,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		} else {
 			// フォールバック配置でもリンクは試みる
 			for (const link of linksFrom(inst).filter((l) => placed.has(l.consumer))) {
-				const routed = routeMachineLink(occ, link);
+				const routed = yield* routeMachineLink(occ, link);
 				if (!routed) {
 					violations.push(`段間接続を配置できませんでした: ${link.item} (${link.producer.recipe.machineId} -> ${link.consumer.recipe.machineId})`);
 					continue;
@@ -2160,12 +2268,12 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 			continue;
 		}
 		for (const link of linksFrom(inst).filter((l) => placed.has(l.consumer))) {
-			const routed = routeMachineLink(occ, link);
+			const routed = yield* routeMachineLink(occ, link);
 			if (routed) commitMachineLink(link, routed);
 		}
 		// この機械への入力リンク (生産者が後から置かれた場合) も引く
 		for (const link of linksTo(inst).filter((l) => placed.has(l.producer))) {
-			const routed = routeMachineLink(occ, link);
+			const routed = yield* routeMachineLink(occ, link);
 			if (routed) commitMachineLink(link, routed);
 		}
 	}
@@ -2202,17 +2310,21 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 			}
 			return bestGap;
 		};
-		const probeCost = (producer: MachineInstance, link: FlowLink): number => {
+		const probeCost = function* (producer: MachineInstance, link: FlowLink): ProgressSteps<number> {
 			const tmp: FlowLink = { producer, consumer: link.consumer, item: link.item, flow: link.flow };
-			const r = routeMachineLink(occ, tmp);
+			const r = yield* routeMachineLink(occ, tmp);
 			return r ? r.plan.cost : Infinity;
 		};
 		let probes = 0;
 		let improved = true;
 		let guard = 0;
+		progressStage = "生産者再割当て";
+		progressFraction = 0.47;
 		while (improved && guard++ < 24) {
 			improved = false;
 			for (const link of flowLinks) {
+				progressDetail = `プローブ ${probes}回`;
+				yield tick();
 				if (routedLinks.has(link)) continue;
 				if (!placed.has(link.producer) || !placed.has(link.consumer)) continue;
 				const cur = link.producer;
@@ -2228,11 +2340,11 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 						outflowOf(c) + link.flow <= supplyOf(c) + 1e-9,
 				);
 				if (cands.length === 0) continue;
-				const curCost = probeCost(cur, link);
+				const curCost = yield* probeCost(cur, link);
 				if (!Number.isFinite(curCost)) continue;
 				for (const cand of cands) {
 					if (probes++ > 400) break;
-					const c = probeCost(cand, link);
+					const c = yield* probeCost(cand, link);
 					if (c < curCost - 1e-9) {
 						link.producer = cand;
 						improved = true;
@@ -2266,8 +2378,14 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		const sweep = flowLinks
 			.filter((l) => !routedLinks.has(l) && placed.has(l.producer) && placed.has(l.consumer))
 			.sort((a, b) => frontDist(a) - frontDist(b) || flowLinks.indexOf(a) - flowLinks.indexOf(b));
+		progressStage = "段間配線";
+		let sweepIndex = 0;
 		for (const link of sweep) {
-			const routed = routeMachineLink(occ, link);
+			sweepIndex++;
+			progressDetail = `${sweepIndex}/${sweep.length}本`;
+			progressFraction = 0.47 + (0.03 * sweepIndex) / Math.max(1, sweep.length);
+			yield tick();
+			const routed = yield* routeMachineLink(occ, link);
 			if (routed) {
 				commitMachineLink(link, routed);
 			} else {
@@ -2277,6 +2395,10 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 	}
 
 	/* ---------------- 協約核心 (回転180でクラスタの上) ---------------- */
+	progressStage = "協約核心・送電";
+	progressDetail = "";
+	progressFraction = 0.52;
+	yield tick();
 
 	const mbb = machineBBox() ?? { x0: 0, y0: 0, x1: 0, y1: 0 };
 	const coreGap = options.coreGap ?? 1;
@@ -2444,7 +2566,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 	/** 送電配置 (デッドスペース優先の貪欲集合被覆)。二重実行はしない */
 	const pylons: { facility: PowerLine; x: number; y: number }[] = [];
 	let powerPlaced = false;
-	const placePower = (): void => {
+	const placePower = function* (nominalFraction: number): ProgressSteps<void> {
 		if (powerPlaced) return;
 		powerPlaced = true;
 		/* ---------------- 送電設備 (デッドスペース優先の貪欲集合被覆) ---------------- */
@@ -2487,6 +2609,10 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 			const allMaxY = Math.max(mbb.y1, stashPos ? stashPos.y + PROTOCOL_STASH.h - 1 : mbb.y1);
 			const feedRowY = coreY + AGREEMENT_CORE.h; // 核心直下の行は供給・搬入が使うため避ける
 			while (uncovered.size > 0) {
+				progressStage = "送電設備";
+				progressDetail = `${pylons.length}基配置済み・残り対象 ${uncovered.size}件`;
+				progressFraction = nominalFraction;
+				yield tick();
 				interface Cand {
 					facility: PowerLine;
 					x: number;
@@ -2533,7 +2659,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 	};
 	// 探索変種: 送電を供給・搬入ルーティングより前に置く。ベルトが敷かれる前は
 	// クラスタ中央のデッドスペースが空いており、全面カバーの1基に収まりやすい。
-	if (options.powerEarly) placePower();
+	if (options.powerEarly) yield* placePower(0.55);
 
 	/* ---------------- 鉱石供給ライン (核心 -> 機械) ---------------- */
 
@@ -2733,7 +2859,13 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 				: (options.supplyOrder ?? "shortest") === "shortest"
 					? [...supplySlots].sort((a, b) => slotEstimate(a) - slotEstimate(b) || a.inst.y - b.inst.y || a.inst.x - b.inst.x)
 					: [...supplySlots].sort((a, b) => a.inst.y - b.inst.y || a.inst.x - b.inst.x);
+		progressStage = "供給配線";
+		let supplyIndex = 0;
 		for (const slot of sorted) {
+			supplyIndex++;
+			progressDetail = `${supplyIndex}/${sorted.length}本`;
+			progressFraction = 0.55 + (0.15 * supplyIndex) / Math.max(1, sorted.length);
+			yield tick();
 			let done = false;
 			// トランク型の生成を優先する (失敗したスロットだけ従来方式へ)
 			if ((options.supplyMode ?? "trunk") === "trunk") {
@@ -2762,6 +2894,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 					.filter((cp) => corePortAvailable(cp, slot.flow))
 					.sort((a, b) => Math.abs(a.x - tp.x) + Math.abs(a.y - tp.y) - (Math.abs(b.x - tp.x) + Math.abs(b.y - tp.y)));
 				for (const cp of sources) {
+					yield tick();
 					const planPath = routePorts(occ, cp, tp, { bounds: clusterBounds(12), softRect: overallRect, outsidePenalty: 1, maxCost: 240 });
 					if (!planPath) continue;
 					const cells = applyPlan(occ, planPath, slot.item, true);
@@ -2810,7 +2943,13 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		// 状では交差を増やす。
 		// 搬入先は下面ポートが基本形。下面で届かない場合のみ上面ポートへ回す
 		const targetSets = [bottomIns, coreInPorts.filter((p) => p.dir === "top")];
+		progressStage = "搬入配線";
+		let deliveryIndex = 0;
 		for (const slot of slots) {
+			deliveryIndex++;
+			progressDetail = `${deliveryIndex}/${slots.length}本`;
+			progressFraction = 0.7 + (0.18 * deliveryIndex) / Math.max(1, slots.length);
+			yield tick();
 			const outs = outPortsOf(slot.inst).filter((p) => portAvailable(slot.inst, "out", p, slot.flow));
 			let done = false;
 			for (const targets of targetSets) {
@@ -2843,31 +2982,34 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 				 * 現在の最良以上になったペアは勝ち目がなく枝刈りできる。
 				 * 評価回数には上限を設け、混雑した配置でも破綻させない。
 				 */
-				const best = selectBestRoute<{ fp: GlobalPortInfo; tp: GlobalPortInfo; penalty: number }, RoutePlan>(
-					pairs.slice(0, PORT_PAIR_TRIES).flatMap(({ fp, tp, dist }) =>
-						[16, 4, 0].map((penalty) => ({ value: { fp, tp, penalty }, lowerBound: dist })),
-					),
-					(c) =>
-						routePorts(occ, c.value.fp, c.value.tp, {
-							bounds: clusterBounds(12),
-							interiorRect,
-							interiorPenalty: c.value.penalty,
-							softRect: overallRect,
-							outsidePenalty: 1,
-							maxCost: 240,
-						}),
-					{
-						maxEvals: 24,
-						earlyExit: false,
-						score: (planPath) => planPath.cells.length + (BRIDGE_COST + BRIDGE_SELECT_EXTRA) * planPath.conversions.length,
-						tieBreak: (planPath) => {
-							let interiorCells = 0;
-							for (const c of planPath.cells) {
-								if (c.x >= interiorRect.x0 && c.x <= interiorRect.x1 && c.y >= interiorRect.y0 && c.y <= interiorRect.y1) interiorCells++;
-							}
-							return interiorCells;
+				const best = yield* mapSteps(
+					selectBestRouteSteps<{ fp: GlobalPortInfo; tp: GlobalPortInfo; penalty: number }, RoutePlan>(
+						pairs.slice(0, PORT_PAIR_TRIES).flatMap(({ fp, tp, dist }) =>
+							[16, 4, 0].map((penalty) => ({ value: { fp, tp, penalty }, lowerBound: dist })),
+						),
+						(c) =>
+							routePorts(occ, c.value.fp, c.value.tp, {
+								bounds: clusterBounds(12),
+								interiorRect,
+								interiorPenalty: c.value.penalty,
+								softRect: overallRect,
+								outsidePenalty: 1,
+								maxCost: 240,
+							}),
+						{
+							maxEvals: 24,
+							earlyExit: false,
+							score: (planPath) => planPath.cells.length + (BRIDGE_COST + BRIDGE_SELECT_EXTRA) * planPath.conversions.length,
+							tieBreak: (planPath) => {
+								let interiorCells = 0;
+								for (const c of planPath.cells) {
+									if (c.x >= interiorRect.x0 && c.x <= interiorRect.x1 && c.y >= interiorRect.y0 && c.y <= interiorRect.y1) interiorCells++;
+								}
+								return interiorCells;
+							},
 						},
-					},
+					),
+					() => tick(),
 				);
 				if (best) {
 					const cells = applyPlan(occ, best.route, plan.targetItem, true);
@@ -2912,6 +3054,10 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 				producers.sort((a, b) => hasReturn(a) - hasReturn(b));
 			}
 			for (const producer of producers) {
+				progressStage = "余り配線";
+				progressDetail = "";
+				progressFraction = 0.9;
+				yield tick();
 				if (remaining <= 1e-9) break;
 				for (const fp of outPortsOf(producer)) {
 					if (remaining <= 1e-9) break;
@@ -2941,7 +3087,7 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 	// ここまでに供給・搬入は引き終わっているため、トランク列の予約は
 	// 解放して送電の埋め込み先として使えるようにする
 	freeReserve();
-	placePower();
+	yield* placePower(0.92);
 
 	/* ---------------- 第2段階: ブリッジのバラし ---------------- */
 	/*
@@ -3112,7 +3258,11 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 
 		let guard = 0;
 		let progress = true;
+		progressStage = "ブリッジ整理";
+		progressFraction = 0.95;
 		while (progress && guard++ < 500) {
+			progressDetail = `${guard}回目`;
+			yield tick();
 			progress = false;
 			for (const b of facilities.filter((f) => f.facility === BRIDGE)) {
 				const conns = connsOf(b);
@@ -3174,6 +3324,10 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 		p.y += shiftY;
 	}
 
+	progressStage = "仕上げ";
+	progressDetail = "";
+	progressFraction = 0.99;
+	yield tick();
 	const stageConnections = connections.filter((c) => c.kind === "stage");
 	const maxBeltRun = stageConnections.filter((c) => !c.horizontalRun).reduce((max, c) => Math.max(max, c.beltCells), 0);
 	const horizontalRunCount = stageConnections.filter((c) => c.horizontalRun).length;
@@ -3194,31 +3348,26 @@ export function buildLayout(plan: ProductionPlan, options: LayoutOptions = {}): 
 }
 
 /* ------------------------------------------------------------------ */
-/* 多スタート探索                                                      */
+/* 構成的ビルド (旧: 多スタート探索)                                    */
 /* ------------------------------------------------------------------ */
 
-/** 探索付きビルドの設定 */
+/**
+ * 探索付きビルドの設定 (互換用)。
+ * 旧来の多スタート探索は廃止され、buildLayoutOptimized は構成的ビルド
+ * (buildLayoutConstructive) に一本化されたため、これらの値は使わない。
+ * 呼び出し側 (テスト等) の互換のために型だけ残す。
+ */
 export interface LayoutSearchOptions {
-	/** 乱数シード (試行列はシードで決定的に決まる) */
+	/** 乱数シード (廃止: 構成的ビルドは乱数を使わない) */
 	seed?: number;
-	/** 試行回数の上限 (ベースラインの決定的ビルドを含む) */
+	/** 試行回数の上限 (廃止: 試行の物量で競わせる方式は取らない) */
 	attempts?: number;
-	/** 時間予算 (ms)。超過したら次の試行に入らず、その時点の最良を返す */
+	/** 時間予算 (廃止: 終了条件は件数と収束で決まる) */
 	maxMs?: number;
-	/** 局所探索フェーズの時間予算 (ms)。既定 1500。0 で局所探索をしない */
+	/** 局所探索フェーズの時間予算 (廃止: 同上) */
 	localSearchMs?: number;
-}
-
-/** 決定的な疑似乱数 (mulberry32) */
-function mulberry32(seed: number): () => number {
-	let a = seed >>> 0;
-	return () => {
-		a = (a + 0x6d2b79f5) >>> 0;
-		let t = a;
-		t = Math.imul(t ^ (t >>> 15), t | 1);
-		t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
-		return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-	};
+	/** 倉庫連結ハブのマップ別パターン */
+	hubPattern?: HubPatternId;
 }
 
 /**
@@ -3287,7 +3436,7 @@ function scoreLess(a: readonly number[], b: readonly number[]): boolean {
 
 /** 局所探索の設定 */
 export interface LocalSearchOptions {
-	/** 時間予算 (ms)。既定 1500 */
+	/** 時間予算 (ms)。既定 1500。deterministic 指定時は使わない */
 	maxMs?: number;
 	/** 1ラウンドで評価する近傍の上限 (既定 24) */
 	maxNeighbors?: number;
@@ -3296,20 +3445,49 @@ export interface LocalSearchOptions {
 	/** ペア交換 (2台の位置交換) も試す (既定 true) */
 	pairSwaps?: boolean;
 	/**
-	 * 修復対象の機械 (machineId + index)。指定した機械の移動を近傍評価で
-	 * 最優先する。監査NGのニアミス配置 (供給の落ちた機械など) を起点に、
+	 * 修復対象の機械。指定した機械の移動を近傍評価で最優先する。
+	 * 監査NGのニアミス配置 (供給の落ちた機械など) を起点に、
 	 * その機械を動かして供給を修復するためのもの。
+	 * itemId は同一機械種を複数レシピが使う場合の識別用。
 	 */
-	repairMachines?: { machineId: string; index: number }[];
+	repairMachines?: { machineId: string; index: number; itemId?: ItemId }[];
+	/**
+	 * 決定的モード: 終了条件から時間予算を排除し、件数の上限
+	 * (maxNeighbors / maxCycles / maxEvaluations) と収束だけで止める。
+	 * 同じ入力には実行環境の速度によらず同じ結果を返すためのもので、
+	 * 構成的ビルド (buildLayoutConstructive) はこちらを使う。
+	 */
+	deterministic?: boolean;
+	/**
+	 * 決定的モードでの評価総数 (ピン再ビルド回数) の上限。既定 160。
+	 * 近傍候補の列挙は幾何から決まる有限個であり、この上限はその
+	 * 評価回数を構造的に bound するための定数 (時間ではない)。
+	 */
+	maxEvaluations?: number;
+	/**
+	 * 最初に見つけた改善を即採用する (既定 false = ラウンド内の最良改善を採用)。
+	 * 近傍は代理指標 (外接縮小 + リンク距離) で順位付け済みのため、
+	 * 先頭側の改善は概ね良い移動であり、評価回数を大きく節約できる。
+	 */
+	firstImprovement?: boolean;
+	/**
+	 * 修復専用モード: repairMachines の機械だけを動かし、監査問題数が
+	 * 厳密に減る移動だけを受け入れる (スコアの下位要素では受け入れない)。
+	 */
+	repairOnly?: boolean;
 }
 
 interface NeighborMove {
 	machineId: string;
 	index: number;
+	itemId: ItemId;
 	x: number;
 	y: number;
 	rotation: Rotation;
 }
+
+/** インスタンスの一意キー (同一機械種を複数レシピが使う場合も区別する) */
+const instanceKey = (machineId: string, index: number, itemId: ItemId): string => `${machineId}#${index}#${itemId}`;
 
 /**
  * 貪欲配置の結果を起点に、機械1台の移動・回転による近傍探索で帯共有型の
@@ -3324,11 +3502,34 @@ interface NeighborMove {
  * 谷を越えるためのもの) を試し、改善したら1台移動へ戻る。
  * 貪欲の初期解に囚われないためのフェーズであり、探索の多スタートとは別物。
  */
+/** 局所探索を最後まで同期実行する (従来API)。実体は localSearchLayoutSteps */
 export function localSearchLayout(plan: ProductionPlan, start: LayoutResult, baseOptions: LayoutOptions, search: LocalSearchOptions = {}): LayoutResult {
+	return runStepsSync(localSearchLayoutSteps(plan, start, baseOptions, search));
+}
+
+/**
+ * 局所探索の本体。評価1回 (ピン再ビルド) の内側の区切りまで進捗を
+ * yield する。fraction は決定的モードでは評価上限に対する割合、
+ * 時間予算モードでは分母が無いため付けない (段階名と評価回数のみ)。
+ */
+export function* localSearchLayoutSteps(
+	plan: ProductionPlan,
+	start: LayoutResult,
+	baseOptions: LayoutOptions,
+	search: LocalSearchOptions = {},
+): ProgressSteps<LayoutResult> {
 	const maxMs = search.maxMs ?? 1500;
 	const maxNeighbors = search.maxNeighbors ?? 24;
 	const maxCycles = search.maxCycles ?? 8;
-	const startedAt = Date.now();
+	const deterministic = search.deterministic ?? false;
+	const maxEvaluations = search.maxEvaluations ?? 160;
+	const firstImprovement = search.firstImprovement ?? false;
+	const repairOnly = search.repairOnly ?? false;
+	const startedAt = activeNow();
+	let evaluations = 0;
+	// 終了条件: 決定的モードでは評価回数 (構造的な上限) だけを見る。
+	// 時間予算は実行環境の速度で結果が変わるため、構成的ビルドでは使わない。
+	const budgetExhausted = (): boolean => (deterministic ? evaluations >= maxEvaluations : activeNow() - startedAt > maxMs);
 	// 再ビルドは決定的に行う (候補ピックの乱数を切る)。ピンで固定した機械は
 	// 候補評価を飛ばすため、乱数の有無は結果に影響しない。
 	const baseOpts: LayoutOptions = { ...baseOptions, rng: undefined, pickTopK: 1 };
@@ -3336,8 +3537,17 @@ export function localSearchLayout(plan: ProductionPlan, start: LayoutResult, bas
 	let currentScore = scoreLayout(current);
 
 	const pinsFrom = (machines: MachineInstance[]): MachinePin[] =>
-		machines.map((m) => ({ machineId: m.recipe.machineId, index: m.index, x: m.x, y: m.y, rotation: m.rotation }));
-	const buildWithPins = (pins: MachinePin[]): LayoutResult => buildLayout(plan, { ...baseOpts, pinMachines: pins, pinStrict: true });
+		machines.map((m) => ({ machineId: m.recipe.machineId, index: m.index, itemId: m.recipe.producedItemId, x: m.x, y: m.y, rotation: m.rotation }));
+	const buildWithPins = function* (pins: MachinePin[]): ProgressSteps<LayoutResult> {
+		evaluations++;
+		const evaluation = evaluations;
+		return yield* mapSteps(buildLayoutSteps(plan, { ...baseOpts, pinMachines: pins, pinStrict: true }), (p) => ({
+			stage: "局所探索",
+			detail: `評価 ${evaluation}/${deterministic ? `最大${maxEvaluations}` : maxEvaluations}回・${p.stage}${p.detail ? ` ${p.detail}` : ""}`,
+			fraction: deterministic ? (evaluation - 1 + (p.fraction ?? 0)) / maxEvaluations : undefined,
+		}));
+	};
+
 
 	/** 機械リストからクラスタ外接矩形を求める */
 	const bboxOf = (machines: { x: number; y: number; w: number; h: number }[]): { area: number; w: number; h: number } => {
@@ -3355,7 +3565,7 @@ export function localSearchLayout(plan: ProductionPlan, start: LayoutResult, bas
 	};
 
 	/** 近傍を生成する。外接の縮小順に並べ、上位 maxNeighbors 件を返す */
-	const generateNeighbors = (machines: MachineInstance[]): NeighborMove[] => {
+	const generateNeighbors = function* (machines: MachineInstance[]): ProgressSteps<NeighborMove[]> {
 		const moves = new Map<string, NeighborMove>();
 		const rects = machines.map((m) => ({ x: m.x, y: m.y, w: m.w, h: m.h }));
 		const overlapsOther = (self: MachineInstance, x: number, y: number, w: number, h: number): boolean =>
@@ -3367,11 +3577,26 @@ export function localSearchLayout(plan: ProductionPlan, start: LayoutResult, bas
 			if (x === m.x && y === m.y && rotation === m.rotation) return;
 			const d = rotatedDims(getMachine(m.recipe.machineId).w, getMachine(m.recipe.machineId).h, rotation);
 			if (overlapsOther(m, x, y, d.w, d.h)) return;
-			const k = `${m.recipe.machineId}#${m.index}:${x},${y},${rotation}`;
-			if (!moves.has(k)) moves.set(k, { machineId: m.recipe.machineId, index: m.index, x, y, rotation });
+			const k = `${instanceKey(m.recipe.machineId, m.index, m.recipe.producedItemId)}:${x},${y},${rotation}`;
+			if (!moves.has(k)) moves.set(k, { machineId: m.recipe.machineId, index: m.index, itemId: m.recipe.producedItemId, x, y, rotation });
 		};
 		const curBox = bboxOf(machines);
+		// 修復対象の集合 (itemId 未指定の指定は machineId + index で照合する)
+		const repairSet = new Set(
+			(search.repairMachines ?? []).flatMap((r) =>
+				machines
+					.filter((m) => m.recipe.machineId === r.machineId && m.index === r.index && (r.itemId === undefined || r.itemId === m.recipe.producedItemId))
+					.map((m) => instanceKey(m.recipe.machineId, m.index, m.recipe.producedItemId)),
+			),
+		);
 		for (const m of machines) {
+			yield {
+				stage: "局所探索",
+				detail: `評価 ${evaluations}/${deterministic ? `最大${maxEvaluations}` : maxEvaluations}回・近傍候補を生成中`,
+				fraction: deterministic ? evaluations / maxEvaluations : undefined,
+			};
+			// 修復専用モードでは修復対象の機械しか動かさない
+			if (repairOnly && !repairSet.has(instanceKey(m.recipe.machineId, m.index, m.recipe.producedItemId))) continue;
 			// その場での回転
 			for (const r of ROTATIONS) add(m, m.x, m.y, r);
 			for (const n of machines) {
@@ -3423,49 +3648,60 @@ export function localSearchLayout(plan: ProductionPlan, start: LayoutResult, bas
 			}
 			return delta;
 		};
-		const repairSet = new Set((search.repairMachines ?? []).map((r) => `${r.machineId}#${r.index}`));
 		const scored = [...moves.values()].map((mv) => {
 			const moved = machines.map((m) => {
-				if (m.recipe.machineId === mv.machineId && m.index === mv.index) {
+				if (instanceKey(m.recipe.machineId, m.index, m.recipe.producedItemId) === instanceKey(mv.machineId, mv.index, mv.itemId)) {
 					const d = rotatedDims(getMachine(m.recipe.machineId).w, getMachine(m.recipe.machineId).h, mv.rotation);
 					return { x: mv.x, y: mv.y, w: d.w, h: d.h };
 				}
 				return { x: m.x, y: m.y, w: m.w, h: m.h };
 			});
 			const b = bboxOf(moved);
-			const self = machines.find((m) => m.recipe.machineId === mv.machineId && m.index === mv.index)!;
+			const self = machines.find((m) => instanceKey(m.recipe.machineId, m.index, m.recipe.producedItemId) === instanceKey(mv.machineId, mv.index, mv.itemId))!;
 			const d = rotatedDims(getMachine(mv.machineId).w, getMachine(mv.machineId).h, mv.rotation);
 			const ld = linkDeltaOf(self, mv.x, mv.y, d.w, d.h);
 			// 修復対象の機械は最優先 (外接の縮小より先に評価する)
-			const repairBonus = repairSet.has(`${mv.machineId}#${mv.index}`) ? -1_000_000 : 0;
+			const repairBonus = repairSet.has(instanceKey(mv.machineId, mv.index, mv.itemId)) ? -1_000_000 : 0;
 			return { mv, key: repairBonus + (b.area - curBox.area) * 10000 + (b.h - curBox.h) * 100 + (b.w - curBox.w), ld };
 		});
-		scored.sort((a, b) => a.key - b.key || a.ld - b.ld);
+		// 同点はインスタンスキーと座標で安定に割る (決定的モードでの再現性のため)
+		scored.sort(
+			(a, b) =>
+				a.key - b.key ||
+				a.ld - b.ld ||
+				instanceKey(a.mv.machineId, a.mv.index, a.mv.itemId).localeCompare(instanceKey(b.mv.machineId, b.mv.index, b.mv.itemId)) ||
+				a.mv.x - b.mv.x ||
+				a.mv.y - b.mv.y ||
+				a.mv.rotation - b.mv.rotation,
+		);
 		return scored.slice(0, maxNeighbors).map((s) => s.mv);
 	};
 
 	/** 1台移動の最良改善を1件探す。無ければ null */
-	const bestSingleMove = (): { result: LayoutResult; score: ReturnType<typeof scoreLayout> } | null => {
-		const neighbors = generateNeighbors(current.machines);
+	const bestSingleMove = function* (): ProgressSteps<{ result: LayoutResult; score: ReturnType<typeof scoreLayout> } | null> {
+		const neighbors = yield* generateNeighbors(current.machines);
 		let best: LayoutResult | null = null;
 		let bestScore = currentScore;
 		for (const mv of neighbors) {
-			if (Date.now() - startedAt > maxMs) break;
+			if (budgetExhausted()) break;
 			const pins = pinsFrom(current.machines).map((p) =>
-				p.machineId === mv.machineId && p.index === mv.index ? { ...p, x: mv.x, y: mv.y, rotation: mv.rotation } : p,
+				p.machineId === mv.machineId && p.index === mv.index && p.itemId === mv.itemId ? { ...p, x: mv.x, y: mv.y, rotation: mv.rotation } : p,
 			);
-			const cand = buildWithPins(pins);
+			const cand = yield* buildWithPins(pins);
 			const s = scoreLayout(cand);
-			if (scoreLess(s, bestScore)) {
+			// 修復専用モードでは監査問題数が厳密に減る移動だけを改善とみなす
+			const improved = repairOnly ? s[0]! < currentScore[0]! && scoreLess(s, bestScore) : scoreLess(s, bestScore);
+			if (improved) {
 				best = cand;
 				bestScore = s;
+				if (firstImprovement) break;
 			}
 		}
 		return best ? { result: best, score: bestScore } : null;
 	};
 
 	/** ペア交換の最良改善を1件探す (段の異なるペアを先に試す)。無ければ null */
-	const bestPairSwap = (): { result: LayoutResult; score: ReturnType<typeof scoreLayout> } | null => {
+	const bestPairSwap = function* (): ProgressSteps<{ result: LayoutResult; score: ReturnType<typeof scoreLayout> } | null> {
 		const ms = current.machines;
 		const pairs: [MachineInstance, MachineInstance][] = [];
 		for (let i = 0; i < ms.length; i++) {
@@ -3476,37 +3712,62 @@ export function localSearchLayout(plan: ProductionPlan, start: LayoutResult, bas
 				pairs.push([a, b]);
 			}
 		}
-		// 段の異なるペア (帯の入れ替え) を先に、段差の大きい順に試す
-		pairs.sort((p, q) => Math.abs(q[0].stage - q[1].stage) - Math.abs(p[0].stage - p[1].stage));
+		// 段の異なるペア (帯の入れ替え) を先に、段差の大きい順に試す。
+		// 同点はインスタンスキーで安定に割る (決定的モードでの再現性のため)
+		pairs.sort(
+			(p, q) =>
+				Math.abs(q[0].stage - q[1].stage) - Math.abs(p[0].stage - p[1].stage) ||
+				instanceKey(p[0].recipe.machineId, p[0].index, p[0].recipe.producedItemId).localeCompare(
+					instanceKey(q[0].recipe.machineId, q[0].index, q[0].recipe.producedItemId),
+				) ||
+				instanceKey(p[1].recipe.machineId, p[1].index, p[1].recipe.producedItemId).localeCompare(
+					instanceKey(q[1].recipe.machineId, q[1].index, q[1].recipe.producedItemId),
+				),
+		);
+		// 決定的モードではペア評価も件数で bound する (全ペアは台数の二乗で膨らむため、
+		// 段差順の上位 maxNeighbors 件までに限る。それ以外は時間予算側の従来動作)
+		const pairCap = deterministic ? maxNeighbors : Infinity;
+		let pairEvaluated = 0;
 		let best: LayoutResult | null = null;
 		let bestScore = currentScore;
 		for (const [a, b] of pairs) {
-			if (Date.now() - startedAt > maxMs) break;
+			if (budgetExhausted() || pairEvaluated >= pairCap) break;
+			pairEvaluated++;
 			// サイズが異なる機械同士の交換は、矩形が重なって置けない場合がある
 			// (ピンが無効なら再ビルドが貪欲へフォールバックするため、評価自体は安全)。
 			// ただし交換後に外接が広がるだけのものは早めに切り捨てる。
+			const keyA = instanceKey(a.recipe.machineId, a.index, a.recipe.producedItemId);
+			const keyB = instanceKey(b.recipe.machineId, b.index, b.recipe.producedItemId);
 			const pins = pinsFrom(current.machines).map((p) => {
-				if (p.machineId === a.recipe.machineId && p.index === a.index) return { ...p, x: b.x, y: b.y };
-				if (p.machineId === b.recipe.machineId && p.index === b.index) return { ...p, x: a.x, y: a.y };
+				const pk = instanceKey(p.machineId, p.index, p.itemId as ItemId);
+				if (pk === keyA) return { ...p, x: b.x, y: b.y };
+				if (pk === keyB) return { ...p, x: a.x, y: a.y };
 				return p;
 			});
-			const cand = buildWithPins(pins);
+			const cand = yield* buildWithPins(pins);
 			const s = scoreLayout(cand);
-			if (scoreLess(s, bestScore)) {
+			const improved = repairOnly ? s[0]! < currentScore[0]! && scoreLess(s, bestScore) : scoreLess(s, bestScore);
+			if (improved) {
 				best = cand;
 				bestScore = s;
+				if (firstImprovement) break;
 			}
 		}
 		return best ? { result: best, score: bestScore } : null;
 	};
 
+	yield {
+		stage: "局所探索",
+		detail: `評価 0/${deterministic ? `最大${maxEvaluations}` : maxEvaluations}回`,
+		fraction: deterministic ? 0 : undefined,
+	};
 	for (let cycle = 0; cycle < maxCycles; cycle++) {
-		if (Date.now() - startedAt > maxMs) break;
+		if (budgetExhausted()) break;
 		let improvedInCycle = false;
 		// 1台移動を収束するまで繰り返す
 		for (;;) {
-			if (Date.now() - startedAt > maxMs) break;
-			const improved = bestSingleMove();
+			if (budgetExhausted()) break;
+			const improved = yield* bestSingleMove();
 			if (!improved) break;
 			current = improved.result;
 			currentScore = improved.score;
@@ -3514,8 +3775,8 @@ export function localSearchLayout(plan: ProductionPlan, start: LayoutResult, bas
 		}
 		// ペア交換を試す。改善したら次のサイクルで再び1台移動へ戻る
 		if (search.pairSwaps ?? true) {
-			if (Date.now() - startedAt > maxMs) break;
-			const swapped = bestPairSwap();
+			if (budgetExhausted()) break;
+			const swapped = yield* bestPairSwap();
 			if (swapped) {
 				current = swapped.result;
 				currentScore = swapped.score;
@@ -3528,182 +3789,246 @@ export function localSearchLayout(plan: ProductionPlan, start: LayoutResult, bas
 }
 
 /**
- * 多スタート探索でレイアウトを競わせ、最良のものを返す。
+ * フロー優先構成の固定プロファイル。
  *
- * - 1回目は従来の決定的ビルド (ベースライン)。探索で悪化することはない。
- * - 続く試行は、実測で有望だったパラメータ族の決定的グリッドを先に回し、
- *   その後は配置順・候補ピック・外接重み・核心位置などをシード付き乱数で
- *   変えたビルドを繰り返す (GRASP 式の多スタート)。
- * - 評価は厳密監査 (src/audit.ts) を通過した配置だけを対象に、辞書式で
- *   [監査問題数, デッドスペース (生産施設のみを占有と数える),
- *    供給+搬入のベルト長, 面積, ベルト以外の施設数, ベルト総数] を比べる。
- * - 試行回数と時間予算に上限を付け、同期的に必ず終わる。
- * - 最後に局所探索フェーズ (localSearchLayout) で勝者を起点に帯共有型への
- *   移行を試みる。勝者のビルドオプションをそのまま引き継いで再ビルドする。
+ * 旧多スタート探索で実測上最良だった族の「設定値」ではなく、その背後に
+ * ある構造原則を固定したもの:
+ * - 原料機械は最後に置く (rawLast): 消費者が先に帯を作り、原料機械は
+ *   既成クラスタの上段・外周に収まるため、核心からの供給の下降が短くなる。
+ * - 供給はトランク方式 + 推定長の長い順 (supplyMode/supplyOrder):
+ *   深い位置へのラインを混雑前に確定させる。
+ * - 原料機械の深さバイアス (supplyDepthWeight): 供給が届きにくい深い
+ *   原料機械を候補評価で割引く。
+ * - サービス空間の固定行数は要求しない (serviceGap: false): 間隔は
+ *   接続ごとのポート幾何から決まる結果であり、1行で捌ける接続を
+ *   2行に広げない。切った場合の歯止めは前面セルの到達可能性ガード
+ *   (corridorGuard、serviceGap を切ると自動で有効) が担う。
+ * - 候補ピックは常に最良 (pickTopK: 1、乱数なし)。
+ *
+ * この構成は単独では供給スロットを落とすことがある (中容量で実測:
+ * 監査3件 = 供給1件の失敗とその波及)。その失敗は「どの機械が未供給か」
+ * という監査の構造情報から特定でき、当該機械の配置判断だけを次善
+ * 候補に差し替えるバックトラックで受けられるため、構成の選択肢を
+ * 物量で増やす必要はない。
  */
+const FLOW_FIRST_PROFILE: LayoutOptions = {
+	pickTopK: 1,
+	growthWeight: 0.5,
+	heightWeight: 0.35,
+	orderMode: 0,
+	supplyMode: "trunk",
+	trunkPref: 0,
+	supplyOrder: "longest",
+	supplyDepthWeight: 2,
+	rawLast: true,
+	shortlistSize: 56,
+	serviceGap: false,
+};
+
+/** バックトラックで試す候補順位の上限 (最良=0 の次から数える)。候補列挙は幾何から決まる有限個であり、順位の範囲はこの定数で bound する */
+const MAX_BACKTRACK_RANK = 6;
+/** 改良フェーズの評価上限 (ピン再ビルド回数)。近傍列挙は幾何から決まる有限個であり、この上限は評価回数を構造的に bound する定数 */
+const REFINE_MAX_EVALUATIONS = 128;
+
+/** 監査メッセージから「物理的に未供給の機械」のインスタンスを特定する */
+function unsuppliedMachines(result: LayoutResult): { machineId: string; index: number; itemId: ItemId }[] {
+	const out: { machineId: string; index: number; itemId: ItemId }[] = [];
+	for (const err of auditLayout(result)) {
+		const m = /物理的に未供給の機械: .* \((-?\d+),(-?\d+)\)/.exec(err);
+		if (!m) continue;
+		const machine = result.machines.find((mc) => mc.x === Number(m[1]) && mc.y === Number(m[2]));
+		if (machine) out.push({ machineId: machine.recipe.machineId, index: machine.index, itemId: machine.recipe.producedItemId });
+	}
+	return out;
+}
+
+/**
+ * 決定的な構成手順でレイアウトを生成する (多スタート探索の置き換え)。
+ *
+ * 手順 (ユーザーの手作業の構成をなぞる):
+ * 1. 構成: ゴール側 (段0) から逆向きに、ポート整列で機械を置く
+ *    (buildLayout)。置き方の原則が異なる2つの構成だけを作る:
+ *    既定構成 (サービス空間の余裕を残す保守的な原則) と、フロー優先
+ *    構成 (FLOW_FIRST_PROFILE)。どちらも乱数なし・候補は常に最良選択。
+ * 2. バックトラック: 品質の良い構成が監査NGなら、監査が指す未供給の
+ *    機械の配置判断だけを次善候補 (順位1, 2, ...) に差し替えて再構成
+ *    する (順位の上限つき)。完成後に機械を動かして直す修復は、配置の
+ *    経済を壊すことが実測されたため採らない。差し替え結果が監査0の
+ *    構成より良い場合だけ採用し、駄目なら監査0の構成を使う。
+ * 3. 改良: 機械をずらしながら配線し直す決定的な有限パス
+ *    (localSearchLayout の決定的モード)。終了は収束と件数上限で
+ *    決まり、時間予算は使わない。同じ入力には常に同じ結果を返す。
+ *
+ * 探索が残る箇所と、その規模を最小化した理由:
+ * - 構成が2つあるのは、サービス空間の原則 (余裕を残す/残さない) が
+ *   プランの構造によって向き不向きを持ち、配置評価の代理指標だけでは
+ *   どちらが正しいか配置前に決められないため。2は「原則の分岐」の
+ *   数であり、乱数試行の物量ではない。両構成とも全ケースで常に作り、
+ *   選択は厳密監査つきの実スコアで行う (推測で選ばない)。
+ * - 改良フェーズの近傍は、他の機械との帯・行の共有とポート整列から
+ *   幾何的に列挙される有限個であり、評価は件数で bound する。
+ *   全機械の全位置を試すような探索はしない。
+ */
+/** 構成的ビルドを最後まで同期実行する (従来API)。実体は buildLayoutConstructiveSteps */
+export function buildLayoutConstructive(plan: ProductionPlan): LayoutResult {
+	return runStepsSync(buildLayoutConstructiveSteps(plan));
+}
+
+/**
+ * 構成的ビルドの本体。進捗の割合は処理時間の実測比で重み付けする:
+ * 構成1件 (候補評価つきのフルビルド) は改良の評価1回 (ピン再ビルド) の
+ * 約5倍の時間がかかるため重み5とし、改良の評価回数は上限 (128回) では
+ * なく収束までの実測 (近傍24件を2巡+ペア交換程度、初期表示では49回) に
+ * 基づく目安56回を分母に使う。目安を超えた分は重みを落として数え続け、
+ * バーが止まらないようにする。評価の上限自体は detail の「最大○回」で示す。
+ */
+export function* buildLayoutConstructiveSteps(plan: ProductionPlan): ProgressSteps<LayoutResult> {
+	interface Construction {
+		result: LayoutResult;
+		options: LayoutOptions;
+		score: ReturnType<typeof scoreLayout>;
+	}
+	const refineCap = plan.totalMachines <= 12 ? REFINE_MAX_EVALUATIONS : 64;
+	const constructionWeight = 5;
+	const expectedRefineEvals = Math.min(refineCap, 56);
+	const totalUnits = 2 * constructionWeight + expectedRefineEvals;
+	const constructions: Construction[] = [];
+	const constructionOptions: LayoutOptions[] = [{}, FLOW_FIRST_PROFILE];
+	for (let i = 0; i < constructionOptions.length; i++) {
+		const options = constructionOptions[i]!;
+		const result = yield* mapSteps(buildLayoutSteps(plan, options), (p) => ({
+			stage: "構成案作成",
+			detail: `${i + 1}/${constructionOptions.length}件目・${p.stage}${p.detail ? ` ${p.detail}` : ""}`,
+			fraction: ((i + (p.fraction ?? 0)) * constructionWeight) / totalUnits,
+		}));
+		constructions.push({ options, result, score: [0, 0, 0, 0, 0, 0] });
+	}
+	for (const c of constructions) c.score = scoreLayout(c.result);
+	const byScore = (a: Construction, b: Construction): number => (scoreLess(a.score, b.score) ? -1 : scoreLess(b.score, a.score) ? 1 : 0);
+	// 監査0の最良と、監査NGの最良は分けて扱う。NG側は修復で監査0に
+	// 届けば品質で勝ることがある (フロー優先構成の中容量がこの形) ため、
+	// クリーンな構成がある場合でも、NG側の品質 (監査以外の要素) が
+	// クリーン側を上回る場合に限り修復を試し、最後は実スコアで選ぶ。
+	const cleanBest = constructions.filter((c) => c.score[0] === 0).sort(byScore)[0];
+	const ngBest = constructions.filter((c) => c.score[0]! > 0).sort(byScore)[0];
+	let backtrackDone = 0;
+	let best: Construction;
+	if (ngBest) {
+		const qualityDominates =
+			!cleanBest || scoreLess([0, ngBest.score[1]!, ngBest.score[2]!, ngBest.score[3]!, ngBest.score[4]!, ngBest.score[5]!], [0, cleanBest.score[1]!, cleanBest.score[2]!, cleanBest.score[3]!, cleanBest.score[4]!, cleanBest.score[5]!]);
+		let backtracked: Construction | null = null;
+		const targets = qualityDominates ? unsuppliedMachines(ngBest.result) : [];
+		// バックトラック: 失敗した機械の配置判断だけを次善候補に差し替えて
+		// 再構成する。根原因が少数の場合だけ意味を持つ (多数の同時失敗は
+		// 単一機械の判断では直らない) ため、未供給が 1〜3 台の場合に限る。
+		// 完成後に機械を動かして直すより、判断そのものを差し替える方が
+		// 配置の経済 (ベルト・ブリッジ) を壊さない (実測: 局所探索による
+		// 修復は中容量でベルト 73→115 に膨らんだ)。
+		if (targets.length >= 1 && targets.length <= 3) {
+			const u = targets[0]!;
+			const key = instanceKey(u.machineId, u.index, u.itemId);
+			for (let rank = 1; rank <= MAX_BACKTRACK_RANK; rank++) {
+				backtrackDone = rank;
+				const r = yield* mapSteps(buildLayoutSteps(plan, { ...ngBest.options, candidateRanks: new Map([[key, rank]]) }), (p) => ({
+					stage: "バックトラック",
+					detail: `候補順位${rank}/${MAX_BACKTRACK_RANK}・${p.stage}${p.detail ? ` ${p.detail}` : ""}`,
+					fraction: Math.min(0.99, ((2 + rank - 1 + (p.fraction ?? 0)) * constructionWeight) / totalUnits),
+				}));
+				const s = scoreLayout(r);
+				if (!backtracked || scoreLess(s, backtracked.score)) backtracked = { result: r, options: ngBest.options, score: s };
+				if (s[0] === 0) break;
+			}
+		}
+		const pool = [cleanBest, backtracked, ngBest].filter((c): c is Construction => c !== null && c !== undefined);
+		best = pool.sort(byScore)[0]!;
+	} else {
+		best = cleanBest!;
+	}
+	if (best.score[0] === 0) {
+		// 改良の評価上限は台数で割る: ピン再ビルドの単価は台数に比例して
+		// 伸びるため、評価回数を台数比例で bound すると全体の仕事量が
+		// 台数の二乗オーダーに収まる (上限は構造定数であり時間ではない)。
+		const refined = yield* mapSteps(
+			localSearchLayoutSteps(plan, best.result, best.options, {
+				deterministic: true,
+				maxNeighbors: 24,
+				maxCycles: 8,
+				maxEvaluations: refineCap,
+			}),
+			(p) => {
+				const evals = (p.fraction ?? 0) * refineCap;
+				const evalUnits = evals <= expectedRefineEvals ? evals : expectedRefineEvals + (evals - expectedRefineEvals) * 0.25;
+				return {
+					stage: p.stage,
+					detail: p.detail,
+					fraction: Math.min(0.99, ((2 + backtrackDone) * constructionWeight + evalUnits) / totalUnits),
+				};
+			},
+		);
+		const refinedScore = scoreLayout(refined);
+		if (scoreLess(refinedScore, best.score)) best = { result: refined, options: best.options, score: refinedScore };
+	}
+	yield { stage: "仕上げ", fraction: 0.99 };
+	return best.result;
+}
+
+/**
+ * レイアウトを生成する (出荷経路)。
+ *
+ * 大規模プランはゴール起点ビルダー (goalbuild.ts) に振り分け、それ以外は
+ * 構成的ビルド (buildLayoutConstructive) で決定的に生成する。
+ * 旧来の多スタート探索 (パラメータ族と乱数試行を時間予算内で競わせる
+ * 方式) は廃止した: 結果が実行環境の速度とシードに左右され、品質が
+ * 「予算を増やせば良くなる」状態に陥っていたため (2026-12-07 実測:
+ * 中容量ではシード変更だけで決定的ビルド並みに劣化し、鋼では単一
+ * ビルド自体が時間予算を超えて探索が一切働かなかった)。
+ * LayoutSearchOptions は互換のためだけに残し、値は使わない。
+ */
+/** レイアウト生成を最後まで同期実行する (従来API)。実体は buildLayoutOptimizedSteps */
 export function buildLayoutOptimized(plan: ProductionPlan, search: LayoutSearchOptions = {}): LayoutResult {
+	return runStepsSync(buildLayoutOptimizedSteps(plan, search));
+}
+
+/** レイアウト生成の本体 (出荷経路)。進捗を yield しながら計算する */
+export function* buildLayoutOptimizedSteps(plan: ProductionPlan, search: LayoutSearchOptions = {}): ProgressSteps<LayoutResult> {
 	// 大規模プラン (92台級) は旧来の前向き貪欲では破綻する (実測: 大容量
 	// 谷地バッテリーで 37x273・監査392件の未完成配置が「結果」として
 	// 表示されていた)。ゴール起点ビルダー (goalbuild.ts) に振り分ける:
 	// 機械だけをゴールから逆向きに置き、配線と一体で局所改良し、
 	// 完成しない場合は約数ラインの完成品に落とす。
-	if (isGoalScale(plan)) return buildGoalLayoutWithFallback(plan);
-	const attempts = search.attempts ?? 32;
-	const maxMs = search.maxMs ?? 2500;
-	const seed = search.seed ?? 1;
-	const startedAt = Date.now();
-	let best = buildLayout(plan);
-	let bestScore = scoreLayout(best);
-	// 勝者のビルドオプションも追跡する (局所探索フェーズが同じ前提で再ビルドするため)。
-	// ベースラインのオプションは既定値 (= 空) とする。
-	let bestOptions: LayoutOptions = {};
-	// ニアミス追跡: 監査NGだがデッド・施設が良い試行も別枠で保持する。
-	// 供給スロットが1件落ちただけの配置 (実測で施設 85〜91・供給 67〜75 の
-	// 族がこの形で出る) は、局所探索でその機械を動かせば供給が修復される
-	// 可能性があり、監査0件の勝者より良い起点になりうる。
-	let bestNg: LayoutResult | null = null;
-	let bestNgScore: [number, number, number, number, number, number] = [Infinity, Infinity, Infinity, Infinity, Infinity, Infinity];
-	let bestNgOptions: LayoutOptions = {};
-	// 実測で有望だったパラメータ族を、乱数列を変えながら複数回ずつ回す。
-	// 同じパラメータでも候補ピックの乱数列で結果が大きく変わるため、
-	// 族 x ストリームの二軸で多様化する。
-	// 乱数列は「生成順」で各試行に固定する (シードは生成時の通し番号から
-	// 決まる)。そのうえで実行順だけを priority で並べ替える: 1試行に
-	// 数秒かかる違反だらけの試行が先頭にあると、それだけで時間予算を
-	// 食い潰して後続の有望な試行が回らなくなるため、実測で速く良い
-	// 試行を先に実行する (2026-12-06 実測: 従来の先頭試行は単独で
-	// 2.3秒・違反22件、対してトランク+rawLast 族は 150ms 前後で
-	// デッド72・面積345 を出した)。
-	// 核心の密着 (coreGap 0) は、核心配置が原料機械の入力前面を覆わないよう
-	// 候補を棄却する修正 (2026-12-06) で違反の発生源が塞がれたため、探索に
-	// 復帰させた。ただし核心が逃げると供給トランクが核心を迂回して長くなる
-	// 場合があり、単独では面積・供給とも悪化する実測もあるため、局所探索と
-	// 組み合わせる前提のファミリーとして扱う。送電ポケットのハード予約
-	// (pocketPos) は段0前面の回廊を塞いで段間リンクを通せなくするため、
-	// ファミリーには含めない。
-	const families: { opts: Omit<LayoutOptions, "rng">; streams: number; priority: number }[] = [
-		// 実行順はストリーム0の実測値の優先度で並べる (2026-12-06 実測)。
-		// 1試行 200〜900ms・予算 2500ms では先頭の 8〜10 試行しか回らないため、
-		// 実測で良い族を先頭に置くことが探索の到達点を決める。
-		// 先頭は serviceGap を切ったトランク+rawLast 族: 単独で面積345・
-		// 供給+搬入78・監査0件を出す (検証ターゲット)。
-		{ opts: { pickTopK: 2, growthWeight: 0.5, heightWeight: 0.35, orderMode: 0, coreOffsetX: 0, pocketOffset: null, powerEarly: false, supplyMode: "trunk", trunkPref: 0, supplyOrder: "longest", supplyDepthWeight: 2, rawLast: true, shortlistSize: 56, serviceGap: false }, streams: 2, priority: 0 },
-		{ opts: { pickTopK: 3, growthWeight: 0.3, heightWeight: 0, orderMode: 0, coreOffsetX: 0, pocketOffset: null, powerEarly: false, supplyMode: "dijkstra", supplyOrder: "position", shortlistSize: 64 }, streams: 2, priority: 1 },
-		// 帯共有コスト + 協調配置の族 (2026-12-06)。帯共有コストで段の帯を
-		// 重ね、協調ボーナスで原料を消費しない段1機械 (組立機) を包装機の
-		// 帯の両側へ寄せる。rawLast と組み合わせると組立機が先に置かれて
-		// 協調ボーナスが発火する (置き順が粉砕機先だと粉砕機が側面を
-		// 先取りしてボーナスが死ぬ)。rawLast 族は供給スロットが落ちて
-		// 厳密監査 NG になる試行が半数近くあるため、監査ゲートで弾かれる。
-		// 供給順を "longest" にすると NG 率が下がる (6シードで 3/6 -> 1/6)
-		// ため、rawLast 族は longest を使う。
-		{ opts: { pickTopK: 3, bandShareWeight: 1, coopStage1Band: 30, supplyDepthWeight: 2, rawLast: true, supplyMode: "trunk", supplyOrder: "longest", shortlistSize: 64 }, streams: 1, priority: 2 },
-		{ opts: { pickTopK: 2, growthWeight: 0.8, heightWeight: 0.7, orderMode: 0, coreOffsetX: 0, pocketOffset: null, powerEarly: false, supplyMode: "dijkstra", supplyOrder: "position", shortlistSize: 64 }, streams: 1, priority: 3 },
-		{ opts: { pickTopK: 4, growthWeight: 0.8, heightWeight: 0.7, orderMode: 3, coreOffsetX: -2, pocketOffset: null, powerEarly: true, supplyMode: "trunk", trunkPref: 1, shortlistSize: 64 }, streams: 1, priority: 4 },
-		// 帯共有 + 深い生産者先置き + 核心密着の族 (2026-12-06)。orderMode 4
-		// (Kahn法) で製錬炉を粉砕機より先に置き、上段の帯を先取りさせる。
-		// coreGap 0 で核心をクラスタに密着させ、クラスタ高さを下げる。
-		// 単独ビルドの実測では面積 440〜480 と悪化するため (核心が逃げて
-		// 供給トランクが核心を迂回する)、後方に置いて局所探索の種にする。
-		{ opts: { pickTopK: 3, bandShareWeight: 1, coopStage1Band: 30, supplyDepthWeight: 2, rawLast: true, orderMode: 4, coreGap: 0, supplyMode: "trunk", supplyOrder: "longest", shortlistSize: 64, serviceGap: false }, streams: 1, priority: 5 },
-		{ opts: { pickTopK: 3, bandShareWeight: 1, coopStage1Band: 30, supplyDepthWeight: 2, supplyMode: "trunk", supplyOrder: "shortest", shortlistSize: 64, maxClusterWidth: 16 }, streams: 1, priority: 6 },
-		{ opts: { pickTopK: 3, bandShareWeight: 1, coopStage1Band: 30, supplyDepthWeight: 2, rawLast: true, supplyMode: "trunk", supplyOrder: "longest", shortlistSize: 64, maxClusterWidth: 14, coreRowDeadWeight: 1 }, streams: 1, priority: 7 },
-		// 幅制御の族 (2026-12-06)。帯共有で高さ9行まで下がっても幅18〜19列に
-		// 膨らむため、幅上限16列 + 核心の行のデッドコスト重み2で幅を抑える。
-		{ opts: { pickTopK: 3, bandShareWeight: 1, coopStage1Band: 30, supplyDepthWeight: 2, rawLast: true, supplyMode: "trunk", supplyOrder: "longest", shortlistSize: 64, maxClusterWidth: 16, coreRowDeadWeight: 2 }, streams: 1, priority: 8 },
-		{ opts: { pickTopK: 3, bandShareWeight: 1, coopStage1Band: 30, supplyDepthWeight: 2, rawLast: true, orderMode: 4, coreGap: 0, supplyMode: "trunk", supplyOrder: "longest", shortlistSize: 64 }, streams: 1, priority: 9 },
-		{ opts: { pickTopK: 3, bandShareWeight: 1, coopStage1Band: 30, supplyDepthWeight: 2, rawLast: true, orderMode: 4, coreGap: 0, supplyMode: "trunk", supplyOrder: "longest", shortlistSize: 64, maxClusterWidth: 16, coreRowDeadWeight: 1 }, streams: 1, priority: 10 },
-		{ opts: { pickTopK: 2, growthWeight: 0.3, heightWeight: 0, orderMode: 0, coreOffsetX: 0, pocketOffset: null, powerEarly: false, supplyMode: "trunk", trunkPref: 0, supplyOrder: "longest", supplyDepthWeight: 2, trunkReserve: 1, shortlistSize: 56 }, streams: 1, priority: 11 },
-		{ opts: { pickTopK: 2, growthWeight: 0.3, heightWeight: 0, orderMode: 0, coreOffsetX: 2, pocketOffset: null, powerEarly: false, supplyMode: "dijkstra", shortlistSize: 64 }, streams: 1, priority: 12 },
-	];
-	const familyAttempts: { options: LayoutOptions; priority: number }[] = [];
-	// 種は (族番号, ストリーム) から決める。族0・ストリーム0 は種 1 になる:
-	// 実測で trunk-gapF がその種で面積345・監査0件を出す一方、従来の
-	// 生成順ベースの種 (7918・15839) では両ストリームとも監査3件 NG になり、
-	// 多スタートの勝者が 375 まで悪化していた (2026-12-06 実測)。
-	families.forEach((fam, famIdx) => {
-		for (let s = 0; s < fam.streams; s++) {
-			familyAttempts.push({
-				options: { ...fam.opts, rng: mulberry32((seed ^ (famIdx * 7919 + s * 104729)) >>> 0) },
-				priority: fam.priority,
-			});
-		}
-	});
-	// 実行順のみを priority で並べ替える (安定ソート)。乱数列は生成順で
-	// 各試行に固定済みのため、設定と乱数列の対応は変わらない。
-	familyAttempts.sort((a, b) => a.priority - b.priority);
-	for (let attempt = 1; attempt < attempts; attempt++) {
-		if (Date.now() - startedAt > maxMs) break;
-		const fromFamily = familyAttempts[attempt - 1];
-		let options: LayoutOptions;
-		if (fromFamily) {
-			options = fromFamily.options;
-		} else {
-			const rng = mulberry32((seed + attempt * 0x9e3779b9) >>> 0);
-			options = {
-				rng,
-				pickTopK: [1, 2, 3, 4, 6][Math.floor(rng() * 5)]!,
-				growthWeight: [0.3, 0.8, 1.5, 3, 6][Math.floor(rng() * 5)]!,
-				heightWeight: [0, 0.7, 2][Math.floor(rng() * 3)]!,
-				orderMode: Math.floor(rng() * 5),
-				coreGap: rng() < 0.3 ? 0 : 1,
-				coreOffsetX: Math.floor(rng() * 7) - 3,
-				pocketOffset: rng() < 0.5 ? null : { dx: Math.floor(rng() * 6) - 1, dy: -2 - Math.floor(rng() * 2) },
-				powerEarly: rng() < 0.5,
-				supplyMode: rng() < 0.85 ? "trunk" : "dijkstra",
-				trunkPref: rng() < 0.5 ? 0 : 1,
-				supplyOrder: rng() < 0.35 ? "longest" : "position",
-				supplyDepthWeight: [0, 0, 1, 2, 3, 5][Math.floor(rng() * 6)]!,
-				trunkReserve: [0, 0, 1, 1, 2][Math.floor(rng() * 5)]! as 0 | 1 | 2,
-				rawLast: rng() < 0.6,
-				maxClusterWidth: [undefined, undefined, 14, 16, 18][Math.floor(rng() * 5)]!,
-				coreRowDeadWeight: [0, 0, 0.5, 1, 2][Math.floor(rng() * 5)]!,
-				// 固定化を外して軸化した配置前提も多様化に混ぜる
-				// (stage0Rotation は実測で搬入が壊れる/悪化するため混ぜない)
-				serviceGap: rng() < 0.35 ? false : true,
-				allowBelow: rng() < 0.25,
-				allowRawDown: rng() < 0.25,
-				frontReserveMode: rng() < 0.35 ? "face" : "all",
-				faceSealDepth: rng() < 0.3 ? 1 : 2,
-				shortlistSize: [40, 56, 80][Math.floor(rng() * 3)]!,
-			};
-		}
-		const result = buildLayout(plan, options);
-		const score = scoreLayout(result);
-		if (scoreLess(score, bestScore)) {
-			best = result;
-			bestScore = score;
-			bestOptions = options;
-		}
-		if (score[0]! > 0 && scoreLess(score, bestNgScore)) {
-			bestNg = result;
-			bestNgScore = score;
-			bestNgOptions = options;
-		}
-	}
-	// 局所探索フェーズ: 多スタート探索の勝者を起点に、帯共有型への移行を試みる。
-	// 貪欲の初期解に囚われないためのもので、厳密監査をゲートに改善だけを受け入れる。
-	// 時間予算は多スタートとは別枠 (既定 1500ms)。
-	// ニアミスがあれば予算を 6:4 に分けて、勝者とニアミスの両方から局所探索し、
-	// 良い方を返す。ニアミスの起点では供給の落ちた機械を修復対象として最優先で動かす。
-	const localSearchMs = search.localSearchMs ?? 1500;
-	if (localSearchMs > 0) {
-		const winnerMs = bestNg ? Math.ceil(localSearchMs * 0.6) : localSearchMs;
-		best = localSearchLayout(plan, best, bestOptions, { maxMs: winnerMs });
-		if (bestNg) {
-			const repairMachines: { machineId: string; index: number }[] = [];
-			for (const err of auditLayout(bestNg)) {
-				const m = /物理的に未供給の機械: .* \((-?\d+),(-?\d+)\)/.exec(err);
-				if (!m) continue;
-				const machine = bestNg.machines.find((mc) => mc.x === Number(m[1]) && mc.y === Number(m[2]));
-				if (machine) repairMachines.push({ machineId: machine.recipe.machineId, index: machine.index });
+	// 大容量谷地バッテリーは共有幹線方式を先に試す。時間予算に依存せず
+	// 決定的に終わり (18/分で約0.5秒)、監査0で完成する。ゴール起点
+	// ビルダーは時間予算依存の局所改良が環境速度で切れ、スマホでは
+	// 未接続が大量に出て未完成になっていた (診断182件)。幹線が
+	// 完成しない場合だけ従来経路へ落とす。
+	if (isBusPlan(plan)) {
+		yield { stage: "共有幹線配置", detail: "帯配置と幹線配線", fraction: 0.1 };
+		const exact = planProductionExact(plan.targetItem, plan.requestedRate * 60);
+		const bus = buildBusLayout(exact, search.hubPattern);
+		if (bus && bus.violations.length === 0 && auditLayout(bus).length === 0) {
+			if (exact.totalMachines !== plan.totalMachines) {
+				bus.fallbackNote =
+					`指定レート ${Math.round(plan.requestedRate * 600) / 10}個/分ちょうどの構成です。` +
+					`釣り合い構成の基本単位は ${Math.round(plan.unitRate * 600) / 10}個/分・${plan.totalMachines}台のため、` +
+					`台数を切り上げて一部機械の稼働率を下げ、指定レートに合わせています。`;
 			}
-			const repaired = localSearchLayout(plan, bestNg, bestNgOptions, {
-				maxMs: localSearchMs - winnerMs,
-				repairMachines,
-			});
-			if (scoreLess(scoreLayout(repaired), scoreLayout(best))) best = repaired;
+			return bus;
 		}
 	}
-	return best;
+	if (isGoalScale(plan)) return yield* buildGoalLayoutWithFallbackSteps(plan, search.hubPattern);
+	const constructive = yield* buildLayoutConstructiveSteps(plan);
+	constructive.hubPattern = search.hubPattern;
+	// 小規模でもハブを使う場合は固定辺の端から端まで補完する。
+	// 核心のみのライン (初期表示) はハブ区間未割当としてそのまま。
+	if (hubPattern(search.hubPattern).placement === "fixed-perimeter") {
+		const completed = completeFixedHub(constructive.facilities, constructive.width, constructive.height, search.hubPattern);
+		if (completed) {
+			constructive.facilities = completed.facilities;
+			constructive.width = completed.width;
+			constructive.height = completed.height;
+		} else {
+			constructive.violations.push("固定ハブを端から端まで設置できませんでした (既存施設と重なります)");
+		}
+	}
+	return constructive;
 }

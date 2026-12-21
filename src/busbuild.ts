@@ -1,0 +1,2130 @@
+/**
+ * 共有幹線方式ビルダー。
+ *
+ * 設計前提は docs/protocol-stash-spec.md に記録した協約貯蔵箱の仕様:
+ * 3x3・電力5・入力3/出力3、通電中は倉庫へ転送、分流・合流・溢れ吸収、
+ * 1箱1アイテム種。在庫モードはセットした個数だけ運ぶ有限供給なので
+ * 定常生産の供給点には使わない。ベルト・ポートは0.5個/秒、1ベルト1種。
+ *
+ * 方式:
+ * - 満杯レーン (0.5個/秒) 同士は束ねられないため、幹線は「満杯レーンの
+ *   並走」として帯状に整列させ、生産者と消費者を列方向に揃える。
+ * - 原料供給は協約核心の左右6ポートと、原料消費者の近くに分散した
+ *   倉庫連結ハブ (基礎2個以内) の搬出口でちょうど賄う。
+ * - 製品は包装機近くの協約貯蔵箱 (製品専用1箱) へ集めて倉庫へ転送し、
+ *   核心への長距離搬入ベルトを不要にする。
+ * - レーン配線は交渉型輻輳制御 (PathFinder方式) で行う。全レーンを
+ *   競合を許して引き直し、競合セルの履歴コストを上げていくことで
+ *   競合のない配線へ収束させる。交差はブリッジ、端数流量の分配・
+ *   合流は分流器・合流器として同一セルを共有する。
+ * - 帯配置では帯を横切るレーン数が隙間列数を超えると構造的に配線
+ *   不能になる (カット容量)。配置はこの容量を意識して決める。
+ */
+import {
+	AGREEMENT_CORE,
+	BELT,
+	BELT_RATE,
+	BRIDGE,
+	CONVERGER,
+	DEPOT_BUS_PORT,
+	DEPOT_BUS_SECTION,
+	DEPOT_UNLOADER,
+	ELECTRIC_PYLON,
+	PROTOCOL_STASH,
+	SPLITTER,
+	getMachine,
+	type Direction,
+	type Facility,
+	type ItemId,
+	type PlacedFacility,
+	type Recipe,
+	type Rotation,
+} from "./data";
+import type { ProductionPlan } from "./engine";
+import type { ConnectionRecord, LayoutResult, MachineInstance } from "./layout";
+import { getRotatedDimensions, rotateDirection, rotatePort } from "./utils";
+import { hubPattern, type HubPatternId } from "./hub";
+import { auditLayout } from "./audit";
+
+const DELTA: Record<Direction, { dx: number; dy: number }> = {
+	top: { dx: 0, dy: -1 },
+	bottom: { dx: 0, dy: 1 },
+	left: { dx: -1, dy: 0 },
+	right: { dx: 1, dy: 0 },
+};
+const OPP: Record<Direction, Direction> = { top: "bottom", bottom: "top", left: "right", right: "left" };
+const DIRS: Direction[] = ["top", "bottom", "left", "right"];
+const key = (x: number, y: number): number => (x + 512) * 2048 + (y + 512);
+
+/** 最小コスト二部割当て (Hungarian法)。cost[i][j]、戻り値は行iへの列割当て */
+function hungarian(cost: number[][]): number[] {
+	const n = cost.length;
+	const m = n > 0 ? cost[0]!.length : 0;
+	const size = Math.max(n, m);
+	if (size === 0) return [];
+	const a: number[][] = Array.from({ length: size + 1 }, (_, i) =>
+		Array.from({ length: size + 1 }, (_, j) => (i > 0 && j > 0 && i <= n && j <= m ? cost[i - 1]![j - 1]! : 0)),
+	);
+	const u = new Array<number>(size + 1).fill(0);
+	const v = new Array<number>(size + 1).fill(0);
+	const p = new Array<number>(size + 1).fill(0);
+	const way = new Array<number>(size + 1).fill(0);
+	for (let i = 1; i <= size; i++) {
+		p[0] = i;
+		let j0 = 0;
+		const minv = new Array<number>(size + 1).fill(Infinity);
+		const used = new Array<boolean>(size + 1).fill(false);
+		do {
+			used[j0] = true;
+			const i0 = p[j0]!;
+			let delta = Infinity;
+			let j1 = 0;
+			for (let j = 1; j <= size; j++) {
+				if (used[j]) continue;
+				const cur = a[i0]![j]! - u[i0]! - v[j]!;
+				if (cur < minv[j]!) {
+					minv[j] = cur;
+					way[j] = j0;
+				}
+				if (minv[j]! < delta) {
+					delta = minv[j]!;
+					j1 = j;
+				}
+			}
+			for (let j = 0; j <= size; j++) {
+				if (used[j]) {
+					u[p[j]!] += delta;
+					v[j] -= delta;
+				} else {
+					minv[j] -= delta;
+				}
+			}
+			j0 = j1;
+		} while (p[j0] !== 0);
+		do {
+			const j1 = way[j0]!;
+			p[j0] = p[j1]!;
+			j0 = j1;
+		} while (j0 !== 0);
+	}
+	const ans = new Array<number>(n).fill(-1);
+	for (let j = 1; j <= size; j++) {
+		if (p[j]! > 0 && p[j]! <= n && j <= m) ans[p[j]! - 1] = j - 1;
+	}
+	return ans;
+}
+
+interface Instance {
+	recipe: Recipe;
+	index: number;
+	x: number;
+	y: number;
+	w: number;
+	h: number;
+	ow: number;
+	oh: number;
+	rotation: Rotation;
+	utilization: number;
+}
+
+interface PortPoint {
+	x: number;
+	y: number;
+	/** ポートの向き (施設から外へ) */
+	dir: Direction;
+	/** 供給専用ポートの場合のアイテム */
+	item?: ItemId;
+}
+
+interface Lane {
+	item: ItemId;
+	flow: number;
+	kind: ConnectionRecord["kind"];
+	from: PortPoint;
+	to: PortPoint;
+	/** 配線済みセル列 */
+	cells?: { x: number; y: number }[];
+	/** 配線済み軸列 (cellsと同順) */
+	pathAxes?: { from: Direction; to: Direction }[];
+}
+
+interface BeltAxis {
+	from: Direction;
+	to: Direction;
+	item: ItemId;
+	flow: number;
+	lane: Lane;
+}
+
+/**
+ * 帯配置テンプレートの役割。アイテム名ではなくレシピグラフの形から導出する:
+ *
+ *   原料A -> 粉末A -+
+ *                    +-> 高密度A -+
+ *   植物 <-> 種 -> 植物粉末 -----+          +-> 製品
+ *                    +-> 高密度B -> 鋼 -> 部品 -+
+ *   原料B -> 中間B -> 粉末B -+
+ *
+ * この形 (2原料・植物ループ1つ・高密度2種が植物粉末を共有) に一致する
+ * プランだけが幹線方式の対象で、台数・分割・搬出口数はプランから導出する。
+ * 形が違うプランは対象外として汎用ビルダーへ落ちる (壊れるのではなく
+ * 幹線方式を使わない)。レシピのアイテム名や台数が変わっても、形が
+ * 同じなら追随する。
+ */
+interface BusRoles {
+	target: ItemId;
+	denseA: ItemId;
+	part: ItemId;
+	steel: ItemId;
+	denseB: ItemId;
+	powderA: ItemId;
+	rawA: ItemId;
+	powderB: ItemId;
+	midB: ItemId;
+	rawB: ItemId;
+	plantPowder: ItemId;
+	plant: ItemId;
+	seed: ItemId;
+}
+
+/** プランのレシピグラフから役割を導出する。形が合わなければ null */
+function deriveBusRoles(plan: ProductionPlan): BusRoles | null {
+	const recipeOf = new Map<ItemId, Recipe>();
+	for (const rp of plan.recipes) {
+		if (recipeOf.has(rp.recipe.producedItemId)) return null;
+		recipeOf.set(rp.recipe.producedItemId, rp.recipe);
+	}
+	const raw = new Set(plan.rawInputs.map((r) => r.item));
+	if (raw.size !== 2) return null;
+	const target = recipeOf.get(plan.targetItem);
+	if (!target || target.ingredients.length !== 2) return null;
+	// 高密度Aは材料2種 (粉末A+植物粉末)、部品は材料1種 (鋼)
+	const denseAIng = target.ingredients.find((i) => recipeOf.get(i.itemId)?.ingredients.length === 2);
+	const partIng = target.ingredients.find((i) => i !== denseAIng);
+	if (!denseAIng || !partIng) return null;
+	const denseA = recipeOf.get(denseAIng.itemId)!;
+	const part = recipeOf.get(partIng.itemId);
+	if (!part || part.ingredients.length !== 1) return null;
+	const steel = recipeOf.get(part.ingredients[0]!.itemId);
+	if (!steel || steel.ingredients.length !== 1) return null;
+	const denseB = recipeOf.get(steel.ingredients[0]!.itemId);
+	if (!denseB || denseB.ingredients.length !== 2) return null;
+	// 植物粉末は高密度A/Bの共通材料
+	const plantPowderIng = denseA.ingredients.find((i) => denseB.ingredients.some((j) => j.itemId === i.itemId));
+	if (!plantPowderIng) return null;
+	const powderAIng = denseA.ingredients.find((i) => i !== plantPowderIng);
+	const powderBIng = denseB.ingredients.find((i) => i.itemId !== plantPowderIng.itemId);
+	if (!powderAIng || !powderBIng) return null;
+	const powderA = recipeOf.get(powderAIng.itemId);
+	const powderB = recipeOf.get(powderBIng.itemId);
+	const plantPowder = recipeOf.get(plantPowderIng.itemId);
+	if (!powderA || !powderB || !plantPowder) return null;
+	if (powderA.ingredients.length !== 1 || powderB.ingredients.length !== 1 || plantPowder.ingredients.length !== 1) return null;
+	const rawA = powderA.ingredients[0]!.itemId;
+	const midB = recipeOf.get(powderB.ingredients[0]!.itemId);
+	if (!midB || midB.ingredients.length !== 1) return null;
+	const rawB = midB.ingredients[0]!.itemId;
+	if (!raw.has(rawA) || !raw.has(rawB) || rawA === rawB) return null;
+	const plant = recipeOf.get(plantPowder.ingredients[0]!.itemId);
+	if (!plant || plant.ingredients.length !== 1) return null;
+	const seed = recipeOf.get(plant.ingredients[0]!.itemId);
+	if (!seed || seed.ingredients.length !== 1 || seed.ingredients[0]!.itemId !== plant.producedItemId) return null;
+	const roles: BusRoles = {
+		target: plan.targetItem,
+		denseA: denseA.producedItemId,
+		part: part.producedItemId,
+		steel: steel.producedItemId,
+		denseB: denseB.producedItemId,
+		powderA: powderA.producedItemId,
+		rawA,
+		powderB: powderB.producedItemId,
+		midB: midB.producedItemId,
+		rawB,
+		plantPowder: plantPowder.producedItemId,
+		plant: plant.producedItemId,
+		seed: seed.producedItemId,
+	};
+	// 役割のアイテムが全て相異なり、プランの全レシピを覆うこと
+	const items = new Set(Object.values(roles));
+	if (items.size !== Object.keys(roles).length) return null;
+	for (const item of recipeOf.keys()) if (!items.has(item)) return null;
+	return roles;
+}
+
+/**
+ * 共有幹線方式の対象プランか。対象はアイテム名ではなくレシピグラフの形と
+ * 規模で決める。規模の下限は、汎用ビルダーで完成する小規模プランまで
+ * 幹線方式に寄せないための振り分け閾値。
+ */
+export function isBusPlan(plan: ProductionPlan): boolean {
+	return plan.totalMachines >= 30 && deriveBusRoles(plan) !== null;
+}
+
+interface BusVariant {
+	flex: boolean;
+	widthBonus: number;
+	gapBonus: number;
+	distAsc: boolean;
+	ppShift: number;
+	densePitchBonus: number;
+	seed: number;
+	assignQuad: number;
+	splitShift: number;
+}
+
+class BusBuilder {
+	private roles: BusRoles;
+	private facilities: PlacedFacility[] = [];
+	private solid = new Set<number>();
+	private instances: Instance[] = [];
+	private byItem = new Map<ItemId, Instance[]>();
+	private lanes: Lane[] = [];
+	private violations: string[] = [];
+	private corePos = { x: 0, y: 0 };
+	private stashPos: { x: number; y: number }[] = [];
+	private pendingBottomHub: (() => PortPoint[]) | null = null;
+	/** 送電柱修復で予約した送電柱位置 (ベルトを引き直して空けた場所) */
+	private reservedPylons: { x: number; y: number }[] = [];
+	/** placePylonsがsolidへ足した送電柱セル (再計算時に外すため) */
+	private pylonCells = new Set<number>();
+	/** 固定ハブ (左辺の内側深さ2+搬出口1) を避けるための機械帯のxオフセット */
+	private offsetX = 0;
+	/* 配線グリッド (setupGridで初期化) */
+	private solidBBox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
+	private gridMinX = 0;
+	private gridMinY = 0;
+	private gridW = 0;
+	private gridH = 0;
+	private solidGrid = new Uint8Array(0);
+	private distGrid = new Int16Array(0);
+	private baseCostH = new Float32Array(0);
+	private baseCostV = new Float32Array(0);
+	private outsideCost = new Float32Array(0);
+	private historyArr = new Float32Array(0);
+	private cellAxes: (BeltAxis[] | null)[] = [];
+	private presentPenalty = 1;
+	private turnCost = 0.3;
+	private shareCost = 0.4;
+	private aStarGen = 0;
+	private gScore = new Float64Array(0);
+	private gGen = new Int32Array(0);
+	private parentNode = new Int32Array(0);
+
+	constructor(private plan: ProductionPlan, private patternId: HubPatternId = "wuling-city-free", private variant: BusVariant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0 }) {
+		this.roles = deriveBusRoles(plan)!;
+		for (const rp of plan.recipes) {
+			const m = getMachine(rp.recipe.machineId);
+			for (let i = 0; i < rp.count; i++) {
+				const inst: Instance = {
+					recipe: rp.recipe,
+					index: i,
+					x: 0,
+					y: 0,
+					w: m.w,
+					h: m.h,
+					ow: m.w,
+					oh: m.h,
+					rotation: 0,
+					utilization: rp.utilizations?.[i] ?? rp.utilization,
+				};
+				this.instances.push(inst);
+				const list = this.byItem.get(rp.recipe.producedItemId) ?? [];
+				list.push(inst);
+				this.byItem.set(rp.recipe.producedItemId, list);
+			}
+		}
+	}
+
+	private group(item: ItemId): Instance[] {
+		return this.byItem.get(item) ?? [];
+	}
+
+	private placeFacility(facility: Facility, x: number, y: number, rotation: Rotation = 0): PlacedFacility {
+		const pf: PlacedFacility = { facility, x, y, rotation };
+		const { w, h } = getRotatedDimensions(facility.w, facility.h, rotation);
+		for (let dy = 0; dy < h; dy++) {
+			for (let dx = 0; dx < w; dx++) {
+				const k = key(x + dx, y + dy);
+				if (this.solid.has(k)) this.violations.push(`配置重複: ${facility.name} (${x + dx},${y + dy})`);
+				this.solid.add(k);
+			}
+		}
+		this.facilities.push(pf);
+		return pf;
+	}
+
+	private placeInstance(inst: Instance, x: number, y: number, rotation: Rotation = 0): void {
+		inst.x = x;
+		inst.y = y;
+		inst.rotation = rotation;
+		const d = getRotatedDimensions(inst.w, inst.h, rotation);
+		inst.w = d.w;
+		inst.h = d.h;
+		this.placeFacility(getMachine(inst.recipe.machineId), x, y, rotation);
+	}
+
+	/** 帯配置: count台を pitch間隔で横に並べる */
+	private band(item: ItemId, start: number, count: number, x0: number, pitch: number, y: number, rotation: Rotation = 0): void {
+		const list = this.group(item);
+		for (let i = 0; i < count; i++) {
+			const inst = list[start + i];
+			if (inst) this.placeInstance(inst, this.offsetX + x0 + i * pitch, y, rotation);
+		}
+	}
+
+	/** 外周固定パターンか (四号谷地)。固定では基礎は無く部品列が既設 */
+	private get fixedHub(): boolean {
+		return hubPattern(this.patternId).placement === "fixed-perimeter";
+	}
+
+	/**
+	 * 自由配置 (武陵) のハブ帯: 基礎1個+部品。sections は部品数。
+	 * 固定 (四号谷地) では使わない (fixedHubL を使う)。
+	 */
+	private hubStrip(y: number, sections: number): { facility: Facility; x: number; y: number; rotation: Rotation }[] {
+		const pieces: { facility: Facility; x: number; y: number; rotation: Rotation }[] = [];
+		// 従来配置: 部品, 基礎(4x4), 部品... (外周3827/1362の実測配置を維持)
+		pieces.push({ facility: DEPOT_BUS_SECTION, x: 0, y, rotation: 0 });
+		pieces.push({ facility: DEPOT_BUS_PORT, x: 8, y, rotation: 0 });
+		for (let i = 0; i < sections - 1; i++) pieces.push({ facility: DEPOT_BUS_SECTION, x: 12 + i * 8, y, rotation: 0 });
+		return pieces;
+	}
+
+	/**
+	 * 四号谷地の固定ハブ。設置するかしないかは選べない常設の障害物で、
+	 * 隣り合う上辺と左辺に沿ったL字型。部品 (8x4) は設置範囲の境界を
+	 * 跨ぎ半分が範囲外に出るため、上辺部品は y=-2 (範囲内は y=0..1 の
+	 * 深さ2)、左辺部品は x=-2 (範囲内は x=0..1 の深さ2) に置く。
+	 * 上下の二辺には置かない。使わない区間も含め、レイアウトの上辺と
+	 * 左辺いっぱいに部品列を置いて障害物として計算に入れる。
+	 * 搬出口は範囲内側の面に付ける (上辺は下向き、左辺は右向き)。
+	 */
+	private fixedHubL(
+		right: number,
+		bottom: number,
+		topUnloaders: { item: ItemId }[],
+		leftUnloaders: { y: number; item: ItemId }[],
+		topStart = 2,
+	): PortPoint[] {
+		const depth = hubPattern(this.patternId).insideDepth;
+		const out = DEPOT_BUS_SECTION.h - depth; // 範囲外へ出る半分 (2マス)
+		// 上辺: 角の部品が左辺の外側まで覆うよう x=-6 から並べる
+		for (let x = -6; x < right; x += DEPOT_BUS_SECTION.w) {
+			this.placeFacility(DEPOT_BUS_SECTION, x, -out, 0);
+		}
+		// 左辺: 角の下 (y=depth) から下端まで
+		for (let y = depth; y < bottom; y += DEPOT_BUS_SECTION.w) {
+			this.placeFacility(DEPOT_BUS_SECTION, -out, y, 90);
+		}
+		const sources: PortPoint[] = [];
+		topUnloaders.forEach((u, i) => {
+			const x = topStart + i * DEPOT_UNLOADER.w;
+			this.placeFacility(DEPOT_UNLOADER, x, depth, 0);
+			sources.push({ x: x + 1, y: depth, dir: "bottom", item: u.item });
+		});
+		for (const u of leftUnloaders) {
+			this.placeFacility(DEPOT_UNLOADER, depth, u.y, 270);
+			sources.push({ x: depth, y: u.y + 1, dir: "right", item: u.item });
+		}
+		return sources;
+	}
+
+	/**
+	 * ハブノードを置き、周囲の搬出口ポートを返す。
+	 * pieces: 基礎/部品の配置。搬出口は背面全面がハブに接する位置だけ使う。
+	 */
+	private hubNode(
+		pieces: { facility: Facility; x: number; y: number; rotation: Rotation }[],
+		maxUnloaders: number,
+		prefer: Direction = "bottom",
+		item?: ItemId,
+		allowAllSides = false,
+		maxPortX = Infinity,
+	): PortPoint[] {
+		for (const p of pieces) this.placeFacility(p.facility, p.x, p.y, p.rotation);
+		// 候補: ハブ矩形の各辺に沿って3マス幅で付着できる位置
+		interface Cand { x: number; y: number; rotation: Rotation; port: PortPoint }
+		const cands: Cand[] = [];
+		const hubCells = new Set<number>();
+		for (const p of pieces) {
+			const { w, h } = getRotatedDimensions(p.facility.w, p.facility.h, p.rotation);
+			for (let dy = 0; dy < h; dy++) for (let dx = 0; dx < w; dx++) hubCells.add(key(p.x + dx, p.y + dy));
+		}
+		const tryAdd = (x: number, y: number, rotation: Rotation) => {
+			const { w, h } = getRotatedDimensions(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, rotation);
+			// ポート位置と向き
+			const portDir = rotateDirection("bottom", rotation);
+			const portLocal = rotation === 0 ? { x: x + 1, y } : rotation === 90 ? { x, y: y + 1 } : rotation === 180 ? { x: x + 1, y } : { x, y: y + 1 };
+			// 背面3セルが全てハブに接するか
+			const back = DELTA[portDir];
+			for (let dy = 0; dy < h; dy++) {
+				for (let dx = 0; dx < w; dx++) {
+					const cx = x + dx;
+					const cy = y + dy;
+					if (this.solid.has(key(cx, cy))) return;
+					if (!hubCells.has(key(cx - back.dx, cy - back.dy))) return;
+				}
+			}
+			if (cands.some((c) => Math.abs(c.x - x) < 3 && Math.abs(c.y - y) < 3 && c.rotation === rotation)) return;
+			// 同じセルを共有する候補は不可
+			for (const c of cands) {
+				const cd = getRotatedDimensions(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, c.rotation);
+				if (x < c.x + cd.w && c.x < x + w && y < c.y + cd.h && c.y < y + h) return;
+			}
+			cands.push({ x, y, rotation, port: { x: portLocal.x, y: portLocal.y, dir: portDir } });
+		};
+		// ハブ全体の外周 (段差部分を含む) に沿って候補を集める。
+		// 背面3セルが全てハブに接する位置だけが候補になる。
+		const cells: [number, number][] = [];
+		for (const p of pieces) {
+			const { w, h } = getRotatedDimensions(p.facility.w, p.facility.h, p.rotation);
+			for (let dy = 0; dy < h; dy++) for (let dx = 0; dx < w; dx++) cells.push([p.x + dx, p.y + dy]);
+		}
+		cells.sort((a, b) => a[1] - b[1] || a[0] - b[0]);
+		// 既定では優先面だけに搬出口を置く。反対面に置くと外周が広がり、
+		// ポート先セルが帯の外になって配線不能になりやすいため。
+		const order: Direction[] = allowAllSides
+			? ([prefer, "bottom", "top", "left", "right"].filter((d, i, a) => a.indexOf(d) === i) as Direction[])
+			: [prefer];
+		for (const dir of order) {
+			for (const [cx, cy] of cells) {
+				if (dir === "bottom") for (let x = cx - 2; x <= cx; x++) tryAdd(x, cy + 1, 0);
+				if (dir === "top") for (let x = cx - 2; x <= cx; x++) tryAdd(x, cy - 1, 180);
+				if (dir === "left") for (let y = cy - 2; y <= cy; y++) tryAdd(cx - 1, y, 90);
+				if (dir === "right") for (let y = cy - 2; y <= cy; y++) tryAdd(cx + 1, y, 270);
+			}
+		}
+		const preferred = cands.filter((c) => c.port.dir === prefer && c.port.x <= maxPortX);
+		let chosen: Cand[];
+		if (preferred.length >= maxUnloaders) {
+			chosen = [];
+			for (let i = 0; i < maxUnloaders; i++) {
+				const idx = maxUnloaders === 1 ? 0 : Math.round((i * (preferred.length - 1)) / (maxUnloaders - 1));
+				const cand = preferred[idx]!;
+				if (!chosen.includes(cand)) chosen.push(cand);
+			}
+			for (const cand of preferred) {
+				if (chosen.length >= maxUnloaders) break;
+				if (!chosen.includes(cand)) chosen.push(cand);
+			}
+		} else {
+			chosen = cands.slice(0, maxUnloaders);
+		}
+		for (const c of chosen) this.placeFacility(DEPOT_UNLOADER, c.x, c.y, c.rotation);
+		return chosen.map((c) => ({ ...c.port, item }));
+	}
+
+	/** 機械のポート座標 (回転対応) */
+	private portPoint(inst: Instance, side: Direction, position: number): PortPoint {
+		return {
+			x: side === "left" ? inst.x : side === "right" ? inst.x + inst.w - 1 : inst.x + position,
+			y: side === "top" ? inst.y : side === "bottom" ? inst.y + inst.h - 1 : inst.y + position,
+			dir: side,
+		};
+	}
+
+	/**
+	 * レーンスロットに対応するポート。スロット番号はポート座標の昇順
+	 * (上下面ならx昇順、左右面ならy昇順) で数える。回転でポートの
+	 * 並びが反転しても、スロットと座標の対応が単調になるため、
+	 * 割当てコストをポート座標で計算すればレーン同士の交差を抑えられる。
+	 * スロットはポート数以内である前提 (全レシピで成立)。
+	 */
+	private slotPort(inst: Instance, kind: "in" | "out", slot: number): PortPoint {
+		const m = getMachine(inst.recipe.machineId);
+		const ports = (kind === "in" ? m.inputs : m.outputs)
+			.map((port) => rotatePort(port, inst.ow, inst.oh, inst.rotation))
+			.map((port) => this.portPoint(inst, port.side, port.position))
+			.sort((a, b) => a.x - b.x || a.y - b.y);
+		return ports[Math.min(slot, ports.length - 1)]!;
+	}
+
+	/**
+	 * 材料ごとの入力スロット開始位置。レーン数の少ない材料を先のスロットに
+	 * 置く (高密度粉末では植物粉末1レーンが先、粉末2レーンが後になる)。
+	 */
+	private ingredientOffsets(inst: Instance): Map<ItemId, number> {
+		const lanesOf = (ing: Recipe["ingredients"][number]) =>
+			Math.max(1, Math.ceil(((ing.count / inst.recipe.processingTime) * inst.utilization) / BELT_RATE - 1e-9));
+		const ings = [...inst.recipe.ingredients].sort((a, b) => lanesOf(a) - lanesOf(b));
+		const offsets = new Map<ItemId, number>();
+		let offset = 0;
+		for (const ing of ings) {
+			offsets.set(ing.itemId, offset);
+			offset += lanesOf(ing);
+		}
+		return offsets;
+	}
+
+	private outputRate(inst: Instance): number {
+		return (inst.recipe.producedCount / inst.recipe.processingTime) * inst.utilization;
+	}
+
+	/** 生産者・消費者間のレーンを生成する (アイテムごとに全ペア距離順で割当て) */
+	private makeLanes(): void {
+		const items = new Set<ItemId>();
+		for (const inst of this.instances) {
+			items.add(inst.recipe.producedItemId);
+			for (const ing of inst.recipe.ingredients) items.add(ing.itemId);
+		}
+		interface Slot { inst: Instance; flow: number; pref: number; port: PortPoint }
+		for (const item of items) {
+			if (item === this.plan.targetItem) continue;
+			const supplies: Slot[] = [];
+			for (const inst of this.group(item)) {
+				let rem = this.outputRate(inst);
+				let ordinal = 0;
+				while (rem > 1e-9) {
+					const flow = Math.min(rem, BELT_RATE);
+					supplies.push({ inst, flow, pref: ordinal, port: this.slotPort(inst, "out", ordinal) });
+					ordinal++;
+					rem -= flow;
+				}
+			}
+			const demands: Slot[] = [];
+			for (const inst of this.instances) {
+				const offsets = this.ingredientOffsets(inst);
+				for (const ing of inst.recipe.ingredients) {
+					if (ing.itemId !== item) continue;
+					const rate = (ing.count / inst.recipe.processingTime) * inst.utilization;
+					let rem = rate;
+					let ordinal = 0;
+					while (rem > 1e-9) {
+						const flow = Math.min(rem, BELT_RATE);
+						const pref = offsets.get(item)! + ordinal;
+						demands.push({ inst, flow, pref, port: this.slotPort(inst, "in", pref) });
+						ordinal++;
+						rem -= flow;
+					}
+				}
+			}
+			if (supplies.length === 0 || demands.length === 0) continue;
+			const assign = (sup: Slot, dem: Slot, flow: number) => {
+				this.lanes.push({ item, flow, kind: "stage", from: sup.port, to: dem.port });
+			};
+			// 割当てコストは機械位置ではなくポート座標で測る。
+			// 機械位置で測ると回転で反転したポート同士が交差する割当てになる。
+			const portDist = (sup: Slot, dem: Slot) =>
+				Math.abs(sup.port.x - dem.port.x) + Math.abs(sup.port.y - dem.port.y);
+			if (supplies.length === demands.length && supplies.every((x, i) => Math.abs(x.flow - demands[i]!.flow) < 1e-9)) {
+				const cost = supplies.map((sup) => demands.map((dem) => portDist(sup, dem)));
+				const match = hungarian(cost);
+				supplies.forEach((sup, i) => {
+					const dem = demands[match[i]!]!;
+					assign(sup, dem, sup.flow);
+				});
+				continue;
+			}
+			const pairs: { sup: Slot; dem: Slot; dist: number }[] = [];
+			for (const sup of supplies) {
+				for (const dem of demands) {
+					if (Math.abs(sup.flow - dem.flow) > 1e-9) continue;
+					pairs.push({ sup, dem, dist: portDist(sup, dem) });
+				}
+			}
+			pairs.sort((a, b) => a.dist - b.dist);
+			const usedSup = new Set<Slot>();
+			const usedDem = new Set<Slot>();
+			for (const { sup, dem } of pairs) {
+				if (usedSup.has(sup) || usedDem.has(dem)) continue;
+				usedSup.add(sup);
+				usedDem.add(dem);
+				assign(sup, dem, sup.flow);
+			}
+			// 端数スロット同士を近い順に突き合わせる
+			const remSup = supplies.filter((x) => !usedSup.has(x));
+			const remDem = demands.filter((x) => !usedDem.has(x));
+			for (const dem of remDem) {
+				let need = dem.flow;
+				while (need > 1e-9) {
+					remSup.sort((a, b) => portDist(a, dem) - portDist(b, dem));
+					const sup = remSup.find((x) => x.flow > 1e-9);
+					if (!sup) break;
+					const flow = Math.min(need, sup.flow);
+					sup.flow -= flow;
+					need -= flow;
+					assign(sup, dem, flow);
+				}
+			}
+		}
+	}
+
+	/** 原料供給レーン: 供給ポートから原料消費者へ (最小コスト割当て) */
+	private supplyLanes(sources: PortPoint[]): void {
+		const rawItems = new Set(this.plan.rawInputs.map((r) => r.item));
+		interface Demand { item: ItemId; inst: Instance; flow: number; port: PortPoint }
+		const demands: Demand[] = [];
+		for (const inst of this.instances) {
+			const offsets = this.ingredientOffsets(inst);
+			for (const ing of inst.recipe.ingredients) {
+				if (!rawItems.has(ing.itemId)) continue;
+				let rem = (ing.count / inst.recipe.processingTime) * inst.utilization;
+				let ordinal = 0;
+				while (rem > 1e-9) {
+					const flow = Math.min(rem, BELT_RATE);
+					demands.push({
+						item: ing.itemId,
+						inst,
+						flow,
+						port: this.slotPort(inst, "in", offsets.get(ing.itemId)! + ordinal),
+					});
+					ordinal++;
+					rem -= flow;
+				}
+			}
+		}
+		// 協約核心のポートはアイテム指定なし (どちらの原料にも使える)。
+		// ハブ搬出口だけがアイテム固定で、割当てはポート座標の距離で決める。
+		const cost = demands.map((d) =>
+			sources.map((src) =>
+				src.item && src.item !== d.item
+					? 100000
+					: Math.abs(src.x - d.port.x) + Math.abs(src.y - d.port.y),
+			),
+		);
+		const match = hungarian(cost);
+		demands.forEach((d, i) => {
+			const src = sources[match[i]!];
+			if (!src || (src.item && src.item !== d.item)) {
+				this.violations.push(`原料供給スロット不足: ${d.item}`);
+				return;
+			}
+			this.lanes.push({
+				item: d.item,
+				flow: d.flow,
+				kind: "supply",
+				from: src,
+				to: d.port,
+			});
+		});
+	}
+
+	/** 製品レーン: 包装機から協約貯蔵箱へ (倉庫へ転送) */
+	private deliveryLanes(stashes: { x: number; y: number }[]): void {
+		const producers = this.group(this.plan.targetItem);
+		producers.forEach((inst, i) => {
+			const stash = stashes[Math.min(i, stashes.length - 1)]!;
+			const from = this.slotPort(inst, "out", 0);
+			let slot = 0;
+			for (let sIdx = 1; sIdx < 3; sIdx++) {
+				if (Math.abs(stash.x + sIdx - from.x) < Math.abs(stash.x + slot - from.x)) slot = sIdx;
+			}
+			this.lanes.push({
+				item: this.plan.targetItem,
+				flow: this.outputRate(inst),
+				kind: "delivery",
+				from,
+				to: { x: stash.x + slot, y: stash.y, dir: "top" },
+			});
+		});
+	}
+
+	/* ---------------- 自由ポート割当てによるレーン生成 ---------------- */
+
+	/** 機械の全ポート (回転対応、座標昇順) */
+	private allPorts(inst: Instance, kind: "in" | "out"): PortPoint[] {
+		const m = getMachine(inst.recipe.machineId);
+		return (kind === "in" ? m.inputs : m.outputs)
+			.map((port) => rotatePort(port, inst.ow, inst.oh, inst.rotation))
+			.map((port) => this.portPoint(inst, port.side, port.position))
+			.sort((a, b) => a.x - b.x || a.y - b.y);
+	}
+
+	/**
+	 * ポートを固定スロットに縛らず、生産者・消費者ペアと使用ポートを
+	 * 距離最小で割り当てる。ポートは汎用 (どの入力ポートでも材料を
+	 * 受け取れる) 前提で、隣接セルが固体に塞がれたポートは使わない。
+	 * 第1段: 単位間の最小費用流。第2段: 機械ごとにポートを割当て。
+	 */
+	private makeLanesFlex(sources: PortPoint[]): void {
+		interface Unit {
+			item: ItemId | null; // null = 任意の原料 (核心ポート)
+			count: number;
+			flow: number;
+			ports: PortPoint[];
+			kind: ConnectionRecord["kind"];
+			label: string;
+			group: string;
+		}
+		const freeCell = (p: PortPoint) => !this.solid.has(key(p.x + DELTA[p.dir].dx, p.y + DELTA[p.dir].dy));
+		const producers: Unit[] = [];
+		const demands: Unit[] = [];
+		for (const inst of this.instances) {
+			const rate = this.outputRate(inst);
+			producers.push({
+				item: inst.recipe.producedItemId,
+				count: Math.max(1, Math.ceil(rate / BELT_RATE - 1e-9)),
+				flow: Math.min(rate, BELT_RATE),
+				ports: this.allPorts(inst, "out"),
+				kind: "stage",
+				label: `${inst.recipe.producedItemId}@${inst.x},${inst.y}`, group: `p${inst.x},${inst.y}`,
+			});
+			for (const ing of inst.recipe.ingredients) {
+				const r = (ing.count / inst.recipe.processingTime) * inst.utilization;
+				demands.push({
+					item: ing.itemId,
+					count: Math.max(1, Math.ceil(r / BELT_RATE - 1e-9)),
+					flow: Math.min(r, BELT_RATE),
+					ports: this.allPorts(inst, "in"),
+					kind: "stage",
+					label: `${inst.recipe.producedItemId}@${inst.x},${inst.y}<-${ing.itemId}`, group: `d${inst.x},${inst.y}`,
+				});
+			}
+		}
+		for (const src of sources) {
+			producers.push({ item: src.item ?? null, count: 1, flow: BELT_RATE, ports: [src], kind: "supply", label: `src@${src.x},${src.y}`, group: `s${src.x},${src.y},${src.dir}` });
+		}
+		// 製品需要: 貯蔵箱の入力ポート全体で包装機の台数分
+		const stashPorts: PortPoint[] = [];
+		for (const st of this.stashPos) for (let i = 0; i < 3; i++) stashPorts.push({ x: st.x + i, y: st.y, dir: "top" });
+		demands.push({
+			item: this.plan.targetItem,
+			count: this.group(this.plan.targetItem).length,
+			flow: BELT_RATE,
+			ports: stashPorts,
+			kind: "delivery",
+			label: "stash", group: "stash",
+		});
+		// 稼働率が端数の機械があると、供給/需要のレーン単位数 (各機械最低1)
+		// がアイテムごとにずれる。不足側はポートに余裕のある機械へ単位を
+		// 足し、余剰側は単位を削って釣り合わせる (流量はベルト容量以下で
+		// 監査されるため、単位の増減自体は流量を偽らない)。
+		{
+			const items = new Set<ItemId>();
+			for (const u of [...producers, ...demands]) if (u.item) items.add(u.item);
+			for (const item of items) {
+				const sup = producers.filter((u) => u.item === item);
+				const dem = demands.filter((u) => u.item === item);
+				let supply = sup.reduce((sum, u) => sum + u.count, 0);
+				const demand = dem.reduce((sum, u) => sum + u.count, 0);
+				while (supply < demand) {
+					const cand = sup
+						.filter((u) => u.count < u.ports.length)
+						.sort((a, b) => b.flow - a.flow)[0];
+					if (!cand) break;
+					cand.count++;
+					supply++;
+				}
+				while (supply > demand) {
+					const cand = [...sup].reverse().find((u) => u.count > 1);
+					if (!cand) break;
+					cand.count--;
+					supply--;
+				}
+			}
+		}
+		const cellOf = (p: PortPoint) => ({ x: p.x + DELTA[p.dir].dx, y: p.y + DELTA[p.dir].dy });
+		const portDist = (a: PortPoint, b: PortPoint): number => {
+			const ca = cellOf(a);
+			const cb = cellOf(b);
+			let d = Math.abs(ca.x - cb.x) + Math.abs(ca.y - cb.y);
+			// ポートの向きに対して背後にある相手は機械を回り込む必要がある
+			const da = DELTA[a.dir];
+			const db = DELTA[b.dir];
+			if ((cb.x - ca.x) * da.dx + (cb.y - ca.y) * da.dy < 0) d += 6;
+			if ((ca.x - cb.x) * db.dx + (ca.y - cb.y) * db.dy < 0) d += 6;
+			return d;
+		};
+		const unitDist = (prod: Unit, dem: Unit): number => {
+			let best = Infinity;
+			for (const a of prod.ports) {
+				if (!freeCell(a)) continue;
+				for (const b of dem.ports) {
+					if (!freeCell(b)) continue;
+					best = Math.min(best, portDist(a, b));
+				}
+			}
+			return best === Infinity ? 10000 : best;
+		};
+		// 最小費用流 (逐次最短路、整数コスト)
+		const P = producers.length;
+		const D = demands.length;
+		const N = 2 + P + D;
+		const SS = 0;
+		const TT = 1;
+		interface Edge { to: number; rev: number; cap: number; cost: number; prod: number; dem: number }
+		const graph: Edge[][] = Array.from({ length: N }, () => []);
+		const addEdge = (from: number, to: number, cap: number, cost: number, prod = -1, dem = -1) => {
+			graph[from]!.push({ to, rev: graph[to]!.length, cap, cost, prod, dem });
+			graph[to]!.push({ to: from, rev: graph[from]!.length - 1, cap: 0, cost: -cost, prod: -1, dem: -1 });
+		};
+		producers.forEach((u, i) => addEdge(SS, 2 + i, u.count, 0));
+		demands.forEach((u, j) => addEdge(2 + P + j, TT, u.count, 0));
+		const rawItems = new Set(this.plan.rawInputs.map((r) => r.item));
+		producers.forEach((prod, i) => {
+			demands.forEach((dem, j) => {
+				const match = prod.item !== null ? prod.item === dem.item : dem.item !== null && rawItems.has(dem.item);
+				if (!match) return;
+				const d = unitDist(prod, dem);
+				addEdge(2 + i, 2 + P + j, Math.min(prod.count, dem.count), d * 10 + d * d * this.variant.assignQuad, i, j);
+			});
+		});
+		const totalDemand = demands.reduce((s, u) => s + u.count, 0);
+		let sent = 0;
+		while (sent < totalDemand) {
+			const dist = new Array<number>(N).fill(Infinity);
+			const prevNode = new Array<number>(N).fill(-1);
+			const prevEdge = new Array<number>(N).fill(-1);
+			dist[SS] = 0;
+			// Bellman-Ford (負辺は逆辺のみ、ノード数小)
+			for (let iter = 0; iter < N; iter++) {
+				let updated = false;
+				for (let v = 0; v < N; v++) {
+					if (dist[v] === Infinity) continue;
+					graph[v]!.forEach((e, ei) => {
+						if (e.cap > 0 && dist[v]! + e.cost < dist[e.to]!) {
+							dist[e.to] = dist[v]! + e.cost;
+							prevNode[e.to] = v;
+							prevEdge[e.to] = ei;
+							updated = true;
+						}
+					});
+				}
+				if (!updated) break;
+			}
+			if (dist[TT] === Infinity) break;
+			let add = totalDemand - sent;
+			for (let v = TT; v !== SS; v = prevNode[v]!) add = Math.min(add, graph[prevNode[v]!]![prevEdge[v]!]!.cap);
+			for (let v = TT; v !== SS; v = prevNode[v]!) {
+				const e = graph[prevNode[v]!]![prevEdge[v]!]!;
+				e.cap -= add;
+				graph[v]![e.rev]!.cap += add;
+			}
+			sent += add;
+		}
+		if (sent < totalDemand) this.violations.push(`自由割当て不足: ${sent}/${totalDemand}`);
+		interface FlexLane { prod: Unit; dem: Unit; from?: PortPoint; to?: PortPoint }
+		const flexLanes: FlexLane[] = [];
+		producers.forEach((prod, i) => {
+			for (const e of graph[2 + i]!) {
+				if (e.prod !== i || e.dem < 0) continue;
+				const used = graph[e.to]![e.rev]!.cap;
+				for (let k = 0; k < used; k++) flexLanes.push({ prod, dem: demands[e.dem]! });
+			}
+		});
+		// 第2段: 生産者ポート -> 消費者ポートの順に機械単位で割当て
+		const assignPorts = (lanes: FlexLane[], side: "prod" | "dem") => {
+			const byUnit = new Map<string, { unit: Unit; list: FlexLane[] }>();
+			for (const l of lanes) {
+				const u = side === "prod" ? l.prod : l.dem;
+				const entry = byUnit.get(u.group) ?? { unit: u, list: [] };
+				entry.list.push(l);
+				byUnit.set(u.group, entry);
+			}
+			for (const { unit, list } of byUnit.values()) {
+				const cost = list.map((l) =>
+					unit.ports.map((p) => {
+						if (!freeCell(p)) return 100000;
+						if (side === "prod") {
+							const other = l.to ? [l.to] : l.dem.ports.filter(freeCell);
+							return other.length ? Math.min(...other.map((b) => portDist(p, b))) : 10000;
+						}
+						return l.from ? portDist(l.from, p) : 10000;
+					}),
+				);
+				const match = hungarian(cost);
+				list.forEach((l, i) => {
+					const port = unit.ports[match[i]!] ?? unit.ports[0]!;
+					if (side === "prod") l.from = port;
+					else l.to = port;
+				});
+			}
+		};
+		assignPorts(flexLanes, "prod");
+		assignPorts(flexLanes, "dem");
+		for (const l of flexLanes) {
+			if (!l.from || !l.to || !l.dem.item) continue;
+			const kind = l.prod.kind === "supply" ? "supply" : l.dem.kind === "delivery" ? "delivery" : "stage";
+			this.lanes.push({ item: l.dem.item, flow: kind === "delivery" ? l.prod.flow : BELT_RATE, kind, from: l.from, to: l.to });
+		}
+	}
+
+	/* ---------------- 交渉型輻輳制御による配線 ---------------- */
+
+	private cellIndex(x: number, y: number): number {
+		return (y - this.gridMinY) * this.gridW + (x - this.gridMinX);
+	}
+
+	/** 配線グリッド・セル基本コストを初期化する */
+	private setupGrid(): void {
+		let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+		for (const pf of this.facilities) {
+			const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+			minX = Math.min(minX, pf.x); minY = Math.min(minY, pf.y);
+			maxX = Math.max(maxX, pf.x + w - 1); maxY = Math.max(maxY, pf.y + h - 1);
+		}
+		// 固定ハブの範囲外の半分は設置範囲に数えない。外接は範囲内
+		// (x>=0, y>=0) の部分だけで測る。
+		this.solidBBox = this.fixedHub
+			? { minX: Math.max(minX, 0), minY: Math.max(minY, 0), maxX, maxY }
+			: { minX, minY, maxX, maxY };
+		const margin = 3;
+		this.gridMinX = minX - margin;
+		this.gridMinY = minY - margin;
+		this.gridW = maxX - minX + 1 + margin * 2;
+		this.gridH = maxY - minY + 1 + margin * 2;
+		const n = this.gridW * this.gridH;
+		this.solidGrid = new Uint8Array(n);
+		if (this.fixedHub) {
+			// 設置範囲の外 (x<0 / y<0) にはベルトを引けない。固定ハブの
+			// 範囲外の半分も含め、範囲外は全て障害物として塞ぐ。
+			for (let gy = 0; gy < this.gridH; gy++) {
+				for (let gx = 0; gx < this.gridW; gx++) {
+					if (this.gridMinX + gx < 0 || this.gridMinY + gy < 0) {
+						this.solidGrid[gy * this.gridW + gx] = 1;
+					}
+				}
+			}
+		}
+		for (const pf of this.facilities) {
+			const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+			for (let dy = 0; dy < h; dy++) {
+				for (let dx = 0; dx < w; dx++) this.solidGrid[this.cellIndex(pf.x + dx, pf.y + dy)] = 1;
+			}
+		}
+		// 固体からの距離 (BFS)。遠い空き地 (角の空白など) にベルトを引くと
+		// 外周が膨らむため、距離に応じてコストを上げる。
+		this.distGrid = new Int16Array(n).fill(-1);
+		const queue: number[] = [];
+		for (let i = 0; i < n; i++) {
+			if (this.solidGrid[i]) {
+				this.distGrid[i] = 0;
+				queue.push(i);
+			}
+		}
+		for (let head = 0; head < queue.length; head++) {
+			const idx = queue[head]!;
+			const x = idx % this.gridW;
+			const y = (idx / this.gridW) | 0;
+			for (const d of DIRS) {
+				const nx = x + DELTA[d].dx;
+				const ny = y + DELTA[d].dy;
+				if (nx < 0 || ny < 0 || nx >= this.gridW || ny >= this.gridH) continue;
+				const nIdx = ny * this.gridW + nx;
+				if (this.distGrid[nIdx] !== -1) continue;
+				this.distGrid[nIdx] = this.distGrid[idx]! + 1;
+				queue.push(nIdx);
+			}
+		}
+		// 行・列の空き率。帯の間のチャネル行や隙間列は空き率が高く、
+		// そこを水平/垂直に進むコストを下げてレーンをチャネルへ誘導する。
+		// 誘導がないとレーンが機械の隙間を縫って暴走し、互いを塞ぎ合う。
+		const rowFree = new Float32Array(this.gridH).fill(0.5);
+		const colFree = new Float32Array(this.gridW).fill(0.5);
+		const bb = this.solidBBox;
+		for (let y = bb.minY; y <= bb.maxY; y++) {
+			let free = 0;
+			for (let x = bb.minX; x <= bb.maxX; x++) if (!this.solidGrid[this.cellIndex(x, y)]) free++;
+			rowFree[y - this.gridMinY] = free / (bb.maxX - bb.minX + 1);
+		}
+		for (let x = bb.minX; x <= bb.maxX; x++) {
+			let free = 0;
+			for (let y = bb.minY; y <= bb.maxY; y++) if (!this.solidGrid[this.cellIndex(x, y)]) free++;
+			colFree[x - this.gridMinX] = free / (bb.maxY - bb.minY + 1);
+		}
+		this.baseCostH = new Float32Array(n);
+		this.baseCostV = new Float32Array(n);
+		this.outsideCost = new Float32Array(n);
+		for (let gy = 0; gy < this.gridH; gy++) {
+			for (let gx = 0; gx < this.gridW; gx++) {
+				const x = this.gridMinX + gx;
+				const y = this.gridMinY + gy;
+				const idx = gy * this.gridW + gx;
+				const outSteps = Math.max(bb.minX - x, x - bb.maxX, bb.minY - y, y - bb.maxY, 0);
+				const outside = outSteps > 0 ? 2.5 + outSteps * 0.8 : 0;
+				const dist = this.distGrid[idx]!;
+				const distPenalty = dist > 3 ? (dist - 3) * 0.6 : 0;
+				this.outsideCost[idx] = outside + distPenalty;
+				const channelBias = 0.9;
+				this.baseCostH[idx] = 1.6 - channelBias * rowFree[gy]! + outside + distPenalty;
+				this.baseCostV[idx] = 1.6 - channelBias * colFree[gx]! + outside + distPenalty;
+			}
+		}
+		this.historyArr = new Float32Array(n);
+		this.cellAxes = new Array<BeltAxis[] | null>(n).fill(null);
+		this.gScore = new Float64Array(n * 16);
+		this.gGen = new Int32Array(n * 16);
+		this.parentNode = new Int32Array(n * 16);
+		this.aStarGen = 0;
+		if (this.fixedHub) {
+			// 固定ハブの外接が設置範囲の境界。ベルトが外へ出ると外周が
+			// 膨らむうえ、ハブ辺の被覆に欠けが出て監査に落ちるため塞ぐ。
+			// 距離・基本コスト計算の後に塞ぐ (先に塞ぐと外周セルの
+			// 距離ペナルティが変わり、既存の配線まで変わってしまう)。
+			for (let gy = 0; gy < this.gridH; gy++) {
+				for (let gx = 0; gx < this.gridW; gx++) {
+					const x = this.gridMinX + gx;
+					const y = this.gridMinY + gy;
+					if (x > this.solidBBox.maxX || y > this.solidBBox.maxY) {
+						this.solidGrid[gy * this.gridW + gx] = 1;
+					}
+				}
+			}
+		}
+	}
+
+	/** 軸集合を (from,to) ごとに集約する。同一軸でアイテムが混ざれば null */
+	private collapseAxes(axes: BeltAxis[]): { from: Direction; to: Direction; item: ItemId; flow: number }[] | null {
+		const pairs: { from: Direction; to: Direction; item: ItemId; flow: number }[] = [];
+		for (const ax of axes) {
+			const found = pairs.find((p) => p.from === ax.from && p.to === ax.to);
+			if (found) {
+				if (found.item !== ax.item) return null;
+				found.flow += ax.flow;
+			} else {
+				pairs.push({ from: ax.from, to: ax.to, item: ax.item, flow: ax.flow });
+			}
+		}
+		return pairs;
+	}
+
+	/**
+	 * 集約済み軸集合が1施設 (ベルト/ブリッジ/分流器/合流器) で表せるか。
+	 * ブリッジは直交する直進2軸 (各0.5まで)。分流・合流は同一アイテムで
+	 * 合計0.5まで、入力1方向または出力1方向。
+	 */
+	private pairsFeasible(pairs: { from: Direction; to: Direction; item: ItemId; flow: number }[]): boolean {
+		if (pairs.some((p) => p.flow > BELT_RATE + 1e-9)) return false;
+		if (pairs.length <= 1) return true;
+		if (
+			pairs.length === 2 &&
+			pairs.every((p) => OPP[p.from] === p.to) &&
+			(pairs[0]!.to === "top" || pairs[0]!.to === "bottom") !== (pairs[1]!.to === "top" || pairs[1]!.to === "bottom")
+		) {
+			return true;
+		}
+		if (!pairs.every((p) => p.item === pairs[0]!.item)) return false;
+		if (pairs.reduce((sum, p) => sum + p.flow, 0) > BELT_RATE + 1e-9) return false;
+		const froms = new Set(pairs.map((p) => p.from));
+		const tos = new Set(pairs.map((p) => p.to));
+		if (froms.size === 1 && !tos.has(pairs[0]!.from)) return true;
+		if (tos.size === 1 && !froms.has(pairs[0]!.to)) return true;
+		return false;
+	}
+
+	private axesFeasible(axes: BeltAxis[]): boolean {
+		const pairs = this.collapseAxes(axes);
+		return pairs !== null && this.pairsFeasible(pairs);
+	}
+
+	/**
+	 * セルへ軸を追加するコスト。共有可能なら安く、競合するなら
+	 * 現在の競合ペナルティと履歴コストに応じた高コストを返す
+	 * (交渉型輻輳制御: 競合を禁止せず価格付けし、反復で解消する)。
+	 */
+	private cellCost(
+		idx: number, from: Direction, to: Direction, item: ItemId, flow: number,
+		hard = false,
+	): number | null {
+		if (this.solidGrid[idx]) return null;
+		// 履歴コストは上限を付けて、良いチャネルセルが永久に毒されないようにする
+		const history = Math.min(this.historyArr[idx]!, 4);
+		const base = to === "left" || to === "right" ? this.baseCostH[idx]! : this.baseCostV[idx]!;
+		const axes = this.cellAxes[idx];
+		if (!axes || axes.length === 0) return base + history * 0.5;
+		const trial: BeltAxis[] = [...axes, { from, to, item, flow, lane: null as unknown as Lane }];
+		const pairs = this.collapseAxes(trial);
+		if (pairs !== null && this.pairsFeasible(pairs)) {
+			const merges = axes.some((ax) => ax.from === from && ax.to === to);
+			return (merges ? 0.01 : this.shareCost) + this.outsideCost[idx]! * 0.3 + history * 0.25;
+		}
+		if (hard) return null;
+		// 競合許容で引く場合は高コストで価格付けする (ブロッカー特定用)
+		return (base + history) * this.presentPenalty;
+	}
+
+	/** A*で1レーンを引く。hard=falseなら競合セルも高コストで通過できる */
+	private routeLane(lane: Lane, hard = false): boolean {
+		const startX = lane.from.x + DELTA[lane.from.dir].dx;
+		const startY = lane.from.y + DELTA[lane.from.dir].dy;
+		const goalX = lane.to.x + DELTA[lane.to.dir].dx;
+		const goalY = lane.to.y + DELTA[lane.to.dir].dy;
+		const inGrid = (x: number, y: number) =>
+			x >= this.gridMinX && y >= this.gridMinY &&
+			x < this.gridMinX + this.gridW && y < this.gridMinY + this.gridH;
+		if (!inGrid(startX, startY) || !inGrid(goalX, goalY)) return false;
+		const startIdx = this.cellIndex(startX, startY);
+		const goalIdx = this.cellIndex(goalX, goalY);
+		if (this.solidGrid[startIdx] || this.solidGrid[goalIdx]) return false;
+		const startFrom = OPP[lane.from.dir];
+		const goalTo = OPP[lane.to.dir];
+		const gen = ++this.aStarGen;
+		const heur = (x: number, y: number) => (Math.abs(x - goalX) + Math.abs(y - goalY)) * 0.8;
+		const heapN: number[] = [];
+		const heapF: number[] = [];
+		const heapPush = (node: number, f: number) => {
+			heapN.push(node);
+			heapF.push(f);
+			let i = heapN.length - 1;
+			while (i > 0) {
+				const parent = (i - 1) >> 1;
+				if (heapF[parent]! <= heapF[i]!) break;
+				[heapN[parent], heapN[i]] = [heapN[i]!, heapN[parent]!];
+				[heapF[parent], heapF[i]] = [heapF[i]!, heapF[parent]!];
+				i = parent;
+			}
+		};
+		const heapPop = (): number => {
+			const top = heapN[0]!;
+			const lastN = heapN.pop()!;
+			const lastF = heapF.pop()!;
+			if (heapN.length > 0) {
+				heapN[0] = lastN;
+				heapF[0] = lastF;
+				let i = 0;
+				for (;;) {
+					const l = i * 2 + 1;
+					const r = l + 1;
+					let m = i;
+					if (l < heapN.length && heapF[l]! < heapF[m]!) m = l;
+					if (r < heapN.length && heapF[r]! < heapF[m]!) m = r;
+					if (m === i) break;
+					[heapN[m], heapN[i]] = [heapN[i]!, heapN[m]!];
+					[heapF[m], heapF[i]] = [heapF[i]!, heapF[m]!];
+					i = m;
+				}
+			}
+			return top;
+		};
+		const encode = (idx: number, from: Direction, to: Direction) =>
+			idx * 16 + DIRS.indexOf(from) * 4 + DIRS.indexOf(to);
+		for (const to of DIRS) {
+			if (to === startFrom) continue;
+			if (startIdx === goalIdx && to !== goalTo) continue;
+			const c = this.cellCost(startIdx, startFrom, to, lane.item, lane.flow, hard);
+			if (c === null) continue;
+			const node = encode(startIdx, startFrom, to);
+			this.gGen[node] = gen;
+			this.gScore[node] = c;
+			this.parentNode[node] = -1;
+			heapPush(node, c + heur(startX, startY));
+		}
+		let found = -1;
+		let guard = 0;
+		while (heapN.length > 0 && guard++ < 120000) {
+			const node = heapPop();
+			const idx = (node / 16) | 0;
+			const from = DIRS[((node % 16) / 4) | 0]!;
+			const to = DIRS[node % 4]!;
+			void from;
+			if (idx === goalIdx && to === goalTo) {
+				found = node;
+				break;
+			}
+			const x = this.gridMinX + (idx % this.gridW);
+			const y = this.gridMinY + ((idx / this.gridW) | 0);
+			const nx = x + DELTA[to].dx;
+			const ny = y + DELTA[to].dy;
+			if (!inGrid(nx, ny)) continue;
+			const nIdx = this.cellIndex(nx, ny);
+			const nFrom = OPP[to];
+			for (const nTo of DIRS) {
+				if (nTo === nFrom) continue;
+				if (nIdx === goalIdx && nTo !== goalTo) continue;
+				const c = this.cellCost(nIdx, nFrom, nTo, lane.item, lane.flow, hard);
+				if (c === null) continue;
+				const g = this.gScore[node]! + c + (nTo !== to ? this.turnCost : 0);
+				const nNode = encode(nIdx, nFrom, nTo);
+				if (this.gGen[nNode] === gen && this.gScore[nNode]! <= g) continue;
+				this.gGen[nNode] = gen;
+				this.gScore[nNode] = g;
+				this.parentNode[nNode] = node;
+				heapPush(nNode, g + heur(nx, ny));
+			}
+		}
+		if (found < 0) return false;
+		const path: number[] = [];
+		for (let node = found; node >= 0; node = this.parentNode[node]!) path.push(node);
+		path.reverse();
+		lane.cells = path.map((node) => {
+			const idx = (node / 16) | 0;
+			return { x: this.gridMinX + (idx % this.gridW), y: this.gridMinY + ((idx / this.gridW) | 0) };
+		});
+		lane.pathAxes = path.map((node) => ({
+			from: DIRS[((node % 16) / 4) | 0]!,
+			to: DIRS[node % 4]!,
+		}));
+		this.addLaneAxes(lane);
+		return true;
+	}
+
+	private addLaneAxes(lane: Lane): void {
+		if (!lane.cells || !lane.pathAxes) return;
+		lane.cells.forEach((cell, i) => {
+			const idx = this.cellIndex(cell.x, cell.y);
+			let axes = this.cellAxes[idx];
+			if (!axes) {
+				axes = [];
+				this.cellAxes[idx] = axes;
+			}
+			axes.push({ from: lane.pathAxes![i]!.from, to: lane.pathAxes![i]!.to, item: lane.item, flow: lane.flow, lane });
+		});
+	}
+
+	private removeLaneAxes(lane: Lane): void {
+		if (!lane.cells) return;
+		for (const cell of lane.cells) {
+			const idx = this.cellIndex(cell.x, cell.y);
+			const axes = this.cellAxes[idx];
+			if (!axes) continue;
+			this.cellAxes[idx] = axes.filter((ax) => ax.lane !== lane);
+			if (this.cellAxes[idx]!.length === 0) this.cellAxes[idx] = null;
+		}
+		lane.cells = undefined;
+		lane.pathAxes = undefined;
+	}
+
+	private clearRouting(): void {
+		this.cellAxes.fill(null);
+		for (const lane of this.lanes) {
+			lane.cells = undefined;
+			lane.pathAxes = undefined;
+		}
+	}
+
+	/**
+	 * 全レーンを配線する。
+	 * まず競合禁止の逐次配線を行い、失敗レーンを競合許容で引いて
+	 * 塞いでいるレーンを特定し、それらを剥がして引き直す
+	 * (rip-up & reroute) ことで失敗を減らす。
+	 * 競合を許すだけの交渉型輻輳制御は、帯のカット容量が不足している
+	 * 配置ではレーンが大回りして全体が崩れるため、主方式には使わない。
+	 */
+	private routeAll(): void {
+		this.setupGrid();
+		// ポート先セルが固体に塞がれたレーンは構造的に配線不能
+		const routable: Lane[] = [];
+		const permanentFailed: Lane[] = [];
+		for (const lane of this.lanes) {
+			const sx = lane.from.x + DELTA[lane.from.dir].dx;
+			const sy = lane.from.y + DELTA[lane.from.dir].dy;
+			const gx = lane.to.x + DELTA[lane.to.dir].dx;
+			const gy = lane.to.y + DELTA[lane.to.dir].dy;
+			const blocked = (x: number, y: number) =>
+				x < this.gridMinX || y < this.gridMinY ||
+				x >= this.gridMinX + this.gridW || y >= this.gridMinY + this.gridH ||
+				this.solidGrid[this.cellIndex(x, y)] === 1;
+			if (blocked(sx, sy) || blocked(gx, gy)) permanentFailed.push(lane);
+			else routable.push(lane);
+		}
+		const dist = (l: Lane) => Math.abs(l.from.x - l.to.x) + Math.abs(l.from.y - l.to.y);
+		// 局所で拘束の強いレーン (植物ループ等) を先に、迂回余地の大きい
+		// 原料供給・製品搬出を後に引く。順序が逆だと長いレーンが
+		// チャネルを塞ぎ、短いレーンが大回りして全体が崩れる。
+		const r = this.roles;
+		const rank = (l: Lane): number => {
+			if (l.kind === "supply") return 60;
+			if (l.kind === "delivery") return 70;
+			if (l.item === r.plant || l.item === r.seed) return 0;
+			if (l.item === r.plantPowder) return 10;
+			if (l.item === r.powderA || l.item === r.powderB) return 20;
+			if (l.item === r.denseA || l.item === r.denseB || l.item === r.steel || l.item === r.part) return 30;
+			return 40;
+		};
+		type Path = { cells: { x: number; y: number }[]; pathAxes: { from: Direction; to: Direction }[] };
+		interface Snapshot { score: number; failed: Lane[]; paths: Map<Lane, Path> }
+		const snapshot = (failed: Lane[]): Snapshot => {
+			let beltCells = 0;
+			let outsideCells = 0;
+			for (let idx = 0; idx < this.cellAxes.length; idx++) {
+				const axes = this.cellAxes[idx];
+				if (!axes || axes.length === 0) continue;
+				beltCells++;
+				const x = this.gridMinX + (idx % this.gridW);
+				const y = this.gridMinY + ((idx / this.gridW) | 0);
+				if (x < this.solidBBox.minX || x > this.solidBBox.maxX || y < this.solidBBox.minY || y > this.solidBBox.maxY) {
+					outsideCells++;
+				}
+			}
+			return {
+				score: failed.length * 10000 + beltCells + outsideCells * 20,
+				failed: [...failed],
+				paths: new Map(
+					routable
+						.filter((l) => l.cells && l.pathAxes)
+						.map((l) => [l, { cells: [...l.cells!], pathAxes: [...l.pathAxes!] }]),
+				),
+			};
+		};
+		const restore = (snap: Snapshot) => {
+			this.clearRouting();
+			for (const [lane, path] of snap.paths) {
+				lane.cells = [...path.cells];
+				lane.pathAxes = [...path.pathAxes];
+				this.addLaneAxes(lane);
+			}
+		};
+
+		/* ---- Phase A+B (決定的な1順序) ---- */
+		const restarts = 1;
+		let globalBest: Snapshot | null = null;
+		let failed: Lane[] = [];
+		const permanentBase = [...permanentFailed];
+		for (let restart = 0; restart < restarts; restart++) {
+			permanentFailed.length = 0;
+			permanentFailed.push(...permanentBase);
+			this.historyArr.fill(0);
+			/* ---- Phase A: 競合禁止の逐次配線 (ランク順・長いレーン優先) ---- */
+			// 複数順序を試して最良スナップショットから剥がし再配線するより、
+			// この1順序から剥がし再配線する方が確実に失敗0へ届く (実測)。
+			let best: Snapshot | null = null;
+			{
+				this.clearRouting();
+				const jitter = (l: Lane) => {
+					if (!this.variant.seed) return 0;
+					let h = this.variant.seed * 2654435761;
+					h = (h ^ (l.from.x * 374761393 + l.from.y * 668265263 + l.to.x * 1274126177 + l.to.y * 2246822519)) >>> 0;
+					h = (h ^ (h >> 13)) * 1274126177 >>> 0;
+					return ((h ^ (h >> 16)) % 1000) / 1000;
+				};
+				const order = [...routable].sort((a, b) => {
+					const ra = rank(a) + jitter(a) * 9;
+					const rb = rank(b) + jitter(b) * 9;
+					if (ra !== rb) return ra - rb;
+					return this.variant.distAsc ? dist(a) - dist(b) : dist(b) - dist(a);
+				});
+				const failed: Lane[] = [];
+				for (const lane of order) {
+					if (!this.routeLane(lane, true)) failed.push(lane);
+				}
+				best = snapshot(failed);
+			}
+			if (!best) return;
+			restore(best);
+			failed = [...best.failed];
+
+			/* ---- Phase B: 失敗レーンの剥がし再配線 ---- */
+			this.presentPenalty = 8;
+			// 停滞上限は候補探索全体の時間との兼ね合い。最良状態が
+			// 40回更新されなければ、その候補は諦めて次の候補へ移る方が
+			// 同じ時間で完成に届きやすい (実測: 結果不変で失敗候補が
+			// 約3分の1の時間で終わる)。
+			let stagnant = 0;
+			const maxAttempts = 300;
+			for (let attempt = 0; attempt < maxAttempts && failed.length > 0 && stagnant < 40; attempt++) {
+				// 失敗レーンを順に1本ずつ対象にする (ランク順に巡回)
+				const sortedFailed = [...failed].sort((a, b) => rank(a) - rank(b) || dist(a) - dist(b));
+				const lane = sortedFailed[attempt % sortedFailed.length]!;
+				// 競合許容で引き、塞いでいるレーンを特定する
+				if (!this.routeLane(lane, false)) {
+					if (!permanentFailed.includes(lane)) permanentFailed.push(lane);
+					failed = failed.filter((l) => l !== lane);
+					continue;
+				}
+				const blockers = new Set<Lane>();
+				for (const cell of lane.cells!) {
+					const idx = this.cellIndex(cell.x, cell.y);
+					const axes = this.cellAxes[idx];
+					if (!axes || this.axesFeasible(axes)) continue;
+					this.historyArr[idx] += 0.5;
+					for (const ax of axes) if (ax.lane !== lane) blockers.add(ax.lane);
+				}
+				this.removeLaneAxes(lane);
+				if (blockers.size === 0) {
+					// 競合なしで引けた (Phase Aの順序では塞がれていただけ)
+					if (this.routeLane(lane, true)) {
+						failed = failed.filter((l) => l !== lane);
+						stagnant = 0;
+					} else {
+						stagnant++;
+					}
+					continue;
+				}
+				if (blockers.size > 10) {
+					stagnant++;
+					continue;
+				}
+				const blockerList = [...blockers].sort((a, b) => rank(a) - rank(b));
+				const savedPaths = new Map<Lane, Path>();
+				for (const b of blockerList) {
+					if (b.cells && b.pathAxes) savedPaths.set(b, { cells: [...b.cells], pathAxes: [...b.pathAxes] });
+					this.removeLaneAxes(b);
+				}
+				const restoreBlockers = () => {
+					for (const b of blockerList) {
+						this.removeLaneAxes(b);
+						const path = savedPaths.get(b);
+						if (path) {
+							b.cells = [...path.cells];
+							b.pathAxes = [...path.pathAxes];
+							this.addLaneAxes(b);
+						}
+					}
+				};
+				if (!this.routeLane(lane, true)) {
+					restoreBlockers();
+					stagnant++;
+					continue;
+				}
+				const newFailed: Lane[] = [];
+				for (const b of blockerList) {
+					if (!this.routeLane(b, true)) newFailed.push(b);
+				}
+				const totalAfter = failed.length - 1 + newFailed.length;
+				if (totalAfter <= failed.length) {
+					// 同数でも構成が変われば局所最適を抜ける可能性があるため受け入れる
+					failed = [...failed.filter((l) => l !== lane), ...newFailed];
+					if (totalAfter < (best?.failed.length ?? Infinity)) {
+						best = snapshot(failed);
+						stagnant = 0;
+					} else {
+						stagnant++;
+					}
+				} else {
+					this.removeLaneAxes(lane);
+					restoreBlockers();
+					stagnant++;
+				}
+			}
+			// 最良状態へ戻す (同数受け入れで悪化していた場合に備える)
+			const currentScore = snapshot(failed).score;
+			if (best && best.score <= currentScore) {
+				restore(best);
+				failed = [...best.failed];
+			}
+			if (!globalBest || best.score < globalBest.score) globalBest = best;
+			if (failed.length === 0) break;
+		}
+		if (globalBest) {
+			restore(globalBest);
+			failed = [...globalBest.failed];
+		}
+		for (const lane of [...permanentFailed, ...failed]) {
+			this.violations.push(
+				`配線失敗: ${lane.item} ${lane.flow}/s (${lane.from.x},${lane.from.y})->(${lane.to.x},${lane.to.y})`,
+			);
+		}
+	}
+
+	/* ---------------- 送電 ---------------- */
+
+	private pylonTargets(): { x: number; y: number; w: number; h: number }[] {
+		const targets = this.instances.map((i) => ({ x: i.x, y: i.y, w: i.w, h: i.h }));
+		for (const s of this.stashPos) targets.push({ x: s.x, y: s.y, w: 3, h: 3 });
+		return targets;
+	}
+
+	private pylonCovers(px: number, py: number, t: { x: number; y: number; w: number; h: number }): boolean {
+		const r = ELECTRIC_PYLON.inradius;
+		return t.x <= px + 1 + r && t.x + t.w - 1 >= px - r && t.y <= py + 1 + r && t.y + t.h - 1 >= py - r;
+	}
+
+	/**
+	 * 送電柱を貪欲に置く。予約済み送電柱 (repairPylon) は先に置く。
+	 * 覆えなかった対象を返す (違反にはしない。修復の余地があるため)。
+	 */
+	private placePylons(): {
+		pylons: { facility: typeof ELECTRIC_PYLON; x: number; y: number }[];
+		uncovered: { x: number; y: number; w: number; h: number }[];
+	} {
+		const targets = this.pylonTargets();
+		const covers = (px: number, py: number, t: { x: number; y: number; w: number; h: number }) =>
+			this.pylonCovers(px, py, t);
+		// 前回の計算でsolidへ足した送電柱セルを外してから置き直す
+		for (const k of this.pylonCells) this.solid.delete(k);
+		this.pylonCells.clear();
+		const uncovered = new Set(targets);
+		const pylons: { facility: typeof ELECTRIC_PYLON; x: number; y: number }[] = [];
+		for (const rp of this.reservedPylons) {
+			pylons.push({ facility: ELECTRIC_PYLON, x: rp.x, y: rp.y });
+			for (let dy = 0; dy < 2; dy++) {
+				for (let dx = 0; dx < 2; dx++) {
+					const k = key(rp.x + dx, rp.y + dy);
+					this.solid.add(k);
+					this.pylonCells.add(k);
+				}
+			}
+			for (const t of targets) if (covers(rp.x, rp.y, t)) uncovered.delete(t);
+		}
+		const { minX, minY, maxX, maxY } = this.solidBBox;
+		const cellFree = (x: number, y: number): boolean => {
+			if (this.solid.has(key(x, y))) return false;
+			if (x < this.gridMinX || y < this.gridMinY || x >= this.gridMinX + this.gridW || y >= this.gridMinY + this.gridH) return true;
+			const axes = this.cellAxes[this.cellIndex(x, y)];
+			return !axes || axes.length === 0;
+		};
+		while (uncovered.size > 0) {
+			let bestPos: { x: number; y: number; covered: typeof targets; score: number } | null = null;
+			// 固体外接の外に置くと外周が膨らむため強く罰する。
+			// 覆える機械が1台増える程度では外に出ない方がよい。
+			for (let y = minY - 2; y <= maxY + 1; y++) {
+				for (let x = minX - 2; x <= maxX + 1; x++) {
+					// 固定ハブでは設置範囲の外に送電柱を置けない
+					if (this.fixedHub && (x < 0 || y < 0 || x + 1 > maxX || y + 1 > maxY)) continue;
+					let free = true;
+					let outsideCells = 0;
+					let distSum = 0;
+					for (let dy = 0; dy < 2 && free; dy++) {
+						for (let dx = 0; dx < 2 && free; dx++) {
+							if (!cellFree(x + dx, y + dy)) free = false;
+							if (x + dx < minX || x + dx > maxX || y + dy < minY || y + dy > maxY) outsideCells++;
+							if (x + dx >= this.gridMinX && y + dy >= this.gridMinY &&
+								x + dx < this.gridMinX + this.gridW && y + dy < this.gridMinY + this.gridH) {
+								distSum += Math.max(0, this.distGrid[this.cellIndex(x + dx, y + dy)]!);
+							}
+						}
+					}
+					if (!free) continue;
+					const covered = [...uncovered].filter((t) => covers(x, y, t));
+					if (covered.length === 0) continue;
+					const score = covered.length * 100 - outsideCells * 80 - distSum * 2;
+					if (!bestPos || score > bestPos.score) bestPos = { x, y, covered, score };
+				}
+			}
+			if (!bestPos) break;
+			pylons.push({ facility: ELECTRIC_PYLON, x: bestPos.x, y: bestPos.y });
+			for (let dy = 0; dy < 2; dy++) {
+				for (let dx = 0; dx < 2; dx++) {
+					const k = key(bestPos.x + dx, bestPos.y + dy);
+					this.solid.add(k);
+					this.pylonCells.add(k);
+				}
+			}
+			for (const t of bestPos.covered) uncovered.delete(t);
+		}
+		return { pylons, uncovered: [...uncovered] };
+	}
+
+	/**
+	 * 送電柱修復: 配線後に送電柱の置き場が無い対象が残った場合、
+	 * その対象を覆える2x2のうち横切るレーンが最も少ない場所を予約し、
+	 * 横切るレーンを剥がして予約場所を避けて引き直す。
+	 * 配線が密な配置では送電柱の置き場がベルトで埋まるのが常態のため、
+	 * 置き場を後から確保する修復として一般に働く。引き直しに失敗した
+	 * 候補は巻き戻して次の候補を試す (決定的順序・上限付き)。
+	 */
+	private repairPylon(uncovered: { x: number; y: number; w: number; h: number }[]): boolean {
+		const { minX, minY, maxX, maxY } = this.solidBBox;
+		// レーンの出入口セルは塞げない (塞ぐとそのレーンが構造的に配線不能)
+		const approach = new Set<number>();
+		for (const lane of this.lanes) {
+			approach.add(key(lane.from.x + DELTA[lane.from.dir].dx, lane.from.y + DELTA[lane.from.dir].dy));
+			approach.add(key(lane.to.x + DELTA[lane.to.dir].dx, lane.to.y + DELTA[lane.to.dir].dy));
+		}
+		interface Spot { x: number; y: number; lanes: Lane[]; beltCells: number; outside: number; covered: number }
+		const spots: Spot[] = [];
+		for (let y = minY - 2; y <= maxY + 1; y++) {
+			for (let x = minX - 2; x <= maxX + 1; x++) {
+				if (this.fixedHub && (x < 0 || y < 0 || x + 1 > maxX || y + 1 > maxY)) continue;
+				const covered = uncovered.filter((t) => this.pylonCovers(x, y, t)).length;
+				if (covered === 0) continue;
+				const lanes = new Set<Lane>();
+				let beltCells = 0;
+				let outside = 0;
+				let ok = true;
+				for (let dy = 0; dy < 2 && ok; dy++) {
+					for (let dx = 0; dx < 2 && ok; dx++) {
+						const cx = x + dx;
+						const cy = y + dy;
+						const k = key(cx, cy);
+						// 施設・予約済み送電柱・レーン出入口は塞げない。
+						// 貪欲配置の送電柱セルは置き直しで空くため許容する。
+						if (approach.has(k)) ok = false;
+						else if (this.solid.has(k) && !this.pylonCells.has(k)) ok = false;
+						else if (this.reservedPylons.some((rp) => cx >= rp.x && cx < rp.x + 2 && cy >= rp.y && cy < rp.y + 2)) ok = false;
+						if (cx < minX || cx > maxX || cy < minY || cy > maxY) outside++;
+						if (cx >= this.gridMinX && cy >= this.gridMinY &&
+							cx < this.gridMinX + this.gridW && cy < this.gridMinY + this.gridH) {
+							const axes = this.cellAxes[this.cellIndex(cx, cy)];
+							if (axes && axes.length > 0) {
+								beltCells++;
+								for (const ax of axes) lanes.add(ax.lane);
+							}
+						}
+					}
+				}
+				if (ok) spots.push({ x, y, lanes: [...lanes], beltCells, outside, covered });
+			}
+		}
+		spots.sort((a, b) =>
+			a.lanes.length - b.lanes.length ||
+			a.beltCells - b.beltCells ||
+			a.outside - b.outside ||
+			b.covered - a.covered ||
+			a.y - b.y || a.x - b.x);
+		type Path = { cells: { x: number; y: number }[]; pathAxes: { from: Direction; to: Direction }[] };
+		for (const spot of spots.slice(0, 12)) {
+			const saved = new Map<Lane, Path>();
+			for (const lane of spot.lanes) {
+				if (lane.cells && lane.pathAxes) saved.set(lane, { cells: [...lane.cells], pathAxes: [...lane.pathAxes] });
+				this.removeLaneAxes(lane);
+			}
+			// 予約場所を配線グリッドの障害物にする
+			for (let dy = 0; dy < 2; dy++) {
+				for (let dx = 0; dx < 2; dx++) {
+					this.solidGrid[this.cellIndex(spot.x + dx, spot.y + dy)] = 1;
+				}
+			}
+			this.reservedPylons.push({ x: spot.x, y: spot.y });
+			const order = [...spot.lanes].sort((a, b) =>
+				(Math.abs(b.from.x - b.to.x) + Math.abs(b.from.y - b.to.y)) -
+				(Math.abs(a.from.x - a.to.x) + Math.abs(a.from.y - a.to.y)));
+			let allOk = true;
+			for (const lane of order) {
+				if (!this.routeLane(lane, true)) { allOk = false; break; }
+			}
+			if (allOk) return true;
+			// 巻き戻し
+			this.reservedPylons.pop();
+			for (let dy = 0; dy < 2; dy++) {
+				for (let dx = 0; dx < 2; dx++) {
+					this.solidGrid[this.cellIndex(spot.x + dx, spot.y + dy)] = 0;
+				}
+			}
+			for (const lane of spot.lanes) {
+				this.removeLaneAxes(lane);
+				const path = saved.get(lane);
+				if (path) {
+					lane.cells = [...path.cells];
+					lane.pathAxes = [...path.pathAxes];
+					this.addLaneAxes(lane);
+				}
+			}
+		}
+		return false;
+	}
+
+	/* ---------------- 配置レイアウト ---------------- */
+
+	/**
+	 * 帯配置。台数・分割・搬出口数・ハブ長・核心/貯蔵箱位置は全てプランから
+	 * 導出し、帯の並び (役割の順序) とチャネル幅だけが方式の定数。
+	 * 18/分 (92台) と 6/分 (32台) では従来の実測配置と一致する。
+	 */
+	private layoutFromPlan(): PortPoint[] {
+		const r = this.roles;
+		const sources: PortPoint[] = [];
+		const n = (item: ItemId) => this.group(item).length;
+		const machineOf = (item: ItemId) => getMachine(this.group(item)[0]!.recipe.machineId);
+		const large = this.plan.totalMachines > 40;
+		// 植物ループの上下分割は高密度A/Bの植物粉末需要比で決める
+		const shareUpper = n(r.denseA) / (n(r.denseA) + n(r.denseB));
+		const splitUpper = (count: number) =>
+			count <= 1 ? count : Math.min(count - 1, Math.max(1, Math.round(count * shareUpper) + this.variant.splitShift));
+		const seedU = splitUpper(n(r.seed));
+		const plantU = splitUpper(n(r.plant));
+		const ppU = splitUpper(n(r.plantPowder));
+		// 内容幅: 粉末A帯 (機械幅で密着) と鋼帯・栽培帯 (ピッチ9) の最大
+		const width = Math.max(
+			n(r.powderA) * machineOf(r.powderA).w,
+			n(r.steel) * 9,
+			plantU * 9,
+			// 高密度A帯の隙間に植物粉末機 (幅3) が入るピッチを確保する
+			1 + machineOf(r.denseA).w + Math.max(0, n(r.denseA) - 1) * (machineOf(r.denseA).w + 3),
+		) + this.variant.widthBonus;
+		// 帯のy座標は機械高+配線チャネルで積む。固定ハブの大規模では
+		// 上辺ハブの内側深さが浅い分だけ上へ詰める。
+		const yPowderA = this.fixedHub && large ? 4 : 6;
+		const yDenseA = yPowderA + machineOf(r.powderA).h + 1 + (this.fixedHub && large ? 1 : 2) + this.variant.gapBonus;
+		const ySeedU = yDenseA + machineOf(r.denseA).h + 1;
+		const yPlantU = ySeedU + machineOf(r.seed).h + 1;
+		const ySteel = yPlantU + machineOf(r.plant).h + 1;
+		const yPart = ySteel + machineOf(r.steel).h + 1;
+		const yPack = yPart + machineOf(r.part).h + (this.fixedHub && large ? 3 : 2) + this.variant.gapBonus;
+		const ySeedL = yPack - 1;
+		const yPlantL = ySeedL + machineOf(r.seed).h + 1;
+		const yDenseB = yPlantL + machineOf(r.plant).h + 2 + this.variant.gapBonus;
+		const yPowderB = yDenseB + machineOf(r.denseB).h + 3 + this.variant.gapBonus;
+		const yMidB = yPowderB + machineOf(r.powderB).h + 1;
+		// ピッチは内容幅へ収まる値とチャネル上限 (9) の小さい方
+		const fitPitch = (count: number, machineW: number, x0: number, cap: number) =>
+			count <= 1 ? cap : Math.max(machineW, Math.min(cap, Math.floor((width - x0 - machineW) / (count - 1))));
+		const pitchDenseA = fitPitch(n(r.denseA), machineOf(r.denseA).w, 1, 99) + this.variant.densePitchBonus;
+		const pitchPlant = fitPitch(plantU, machineOf(r.plant).w, 0, 9);
+		const pitchSeed = seedU > 0 ? Math.round((pitchPlant * plantU) / seedU) : pitchPlant;
+		const pitchSteel = fitPitch(n(r.steel), machineOf(r.steel).w, 3, 9);
+		const pitchPack = Math.round((pitchSteel * n(r.steel)) / Math.max(1, n(r.target)));
+		const pitchDenseB = Math.max(machineOf(r.denseB).w, fitPitch(n(r.denseB), machineOf(r.denseB).w, 0, this.fixedHub && large ? 8 : 9));
+		const pitchFerrGroup = pitchDenseB;
+		// 原料レーン数 (搬出口数) は原料供給レートから導出する
+		const rawLanes = (item: ItemId) => {
+			const raw = this.plan.rawInputs.find((x) => x.item === item);
+			return raw ? Math.ceil(raw.rate / BELT_RATE - 1e-9) : 0;
+		};
+		const lanesA = rawLanes(r.rawA);
+		const lanesB = rawLanes(r.rawB);
+		// 協約核心の位置: 大規模は高密度B帯の右端、小規模は植物ループの右
+		const coreDx = large ? width - 6 : width - 3;
+		const coreY = large ? yDenseB : ySeedU;
+		if (this.fixedHub) {
+			// L字固定ハブ: 上辺で原料A、左辺で原料B (+大規模は核心ポート併用)。
+			// 搬出口は原料レーン数分で、原料B側は予備2個を足す (未接続分は
+			// 生成後に除去される)。
+			this.offsetX = 6;
+			const topCount = large ? lanesA - 1 : lanesA;
+			const top = Array.from({ length: topCount }, () => ({ item: r.rawA }));
+			const left: { y: number; item: ItemId }[] = [];
+			if (large) left.push({ y: 3, item: r.rawA });
+			const leftStartY = large ? ySteel - 3 : yPlantL + 1;
+			for (let i = 0; i < lanesB + 2; i++) left.push({ y: leftStartY + i * 3, item: r.rawB });
+			const hubRight = this.offsetX + width + (large ? 14 : 6);
+			const hubBottom = large ? yMidB + 4 : Math.max(yMidB + 9, 74);
+			sources.push(...this.fixedHubL(hubRight, hubBottom, top, left, large ? this.offsetX : 2));
+			if (large) {
+				const cx = this.offsetX + coreDx;
+				for (const dy of [1, 4, 7]) {
+					sources.push({ x: cx, y: coreY + dy, dir: "left" });
+					sources.push({ x: cx + 8, y: coreY + dy, dir: "right" });
+				}
+			}
+		} else {
+			// 自由配置: 上部ハブで原料A、下部ハブで原料B。部品数は搬出口の
+			// 付着面長 (搬出口数*3) から導出する。
+			const sectionsFor = (unloaders: number) => Math.max(1, Math.ceil((unloaders * 3 - 4) / 8));
+			const hubWidth = (sections: number) => 12 + (sections - 1) * 8;
+			const topCount = large ? lanesA - 1 : lanesA;
+			const topSections = sectionsFor(topCount);
+			sources.push(
+				...this.hubNode(this.hubStrip(0, topSections), topCount, "bottom", r.rawA, false, hubWidth(topSections) - 3),
+			);
+			if (large) {
+				// 上部ハブ右側面の搬出口 (原料Aの残り1レーン)
+				this.placeFacility(DEPOT_UNLOADER, hubWidth(topSections), 0, 270);
+				sources.push({ x: hubWidth(topSections), y: 1, dir: "right", item: r.rawA });
+			}
+			const bottomCount = lanesB + 2;
+			const bottomSections = sectionsFor(bottomCount);
+			// 下部ハブは帯配置の後に置く (搬出口候補が帯と重ならないため)
+			this.pendingBottomHub = () =>
+				this.hubNode(this.hubStrip(yMidB + 5, bottomSections), bottomCount, "top", r.rawB, false, hubWidth(bottomSections) - 3);
+		}
+		this.corePos = { x: this.offsetX + coreDx, y: coreY };
+		this.placeFacility(AGREEMENT_CORE, this.corePos.x, this.corePos.y);
+
+		// 植物粉末機は高密度帯の隙間に置く。理想位置に最も近い隙間へ吸着させる
+		// (台数が変わってピッチがずれても重ならないため)。
+		const gapPlace = (x0: number, pitch: number, count: number, machineW: number, ideals: number[]): number[] => {
+			const intervals: [number, number][] = [];
+			for (let i = 0; i < count - 1; i++) {
+				const gapStart = x0 + i * pitch + machineW;
+				const gapW = pitch - machineW;
+				if (gapW >= 3) intervals.push([gapStart, gapStart + gapW - 3]);
+			}
+			const after = x0 + Math.max(0, count - 1) * pitch + machineW;
+			if (after + 3 <= width) intervals.push([after, width - 3]);
+			const placed: number[] = [];
+			for (const ideal of ideals) {
+				let best: number | null = null;
+				for (const [lo, hi] of intervals) {
+					const x = Math.min(hi, Math.max(lo, ideal));
+					if (placed.some((q) => Math.abs(q - x) < 3)) continue;
+					if (best === null || Math.abs(x - ideal) < Math.abs(best - ideal)) best = x;
+				}
+				placed.push(best ?? ideal);
+			}
+			return placed;
+		};
+		// 粉末A帯: 1行最大15台で折り返し、余りは右寄せで次の行へ
+		{
+			const pitch = machineOf(r.powderA).w;
+			const perRow = Math.max(1, Math.floor(width / pitch));
+			const firstRow = Math.min(n(r.powderA), Math.min(perRow, 15));
+			this.band(r.powderA, 0, firstRow, 0, pitch, yPowderA);
+			let placed = firstRow;
+			let row = 1;
+			while (placed < n(r.powderA)) {
+				const chunk = Math.min(n(r.powderA) - placed, perRow);
+				this.band(r.powderA, placed, chunk, width - chunk * pitch, pitch, yPowderA + row);
+				placed += chunk;
+				row++;
+			}
+		}
+		this.band(r.denseA, 0, n(r.denseA), 1, pitchDenseA, yDenseA);
+		{
+			const ideals = Array.from({ length: ppU }, (_, i) =>
+				Math.round((pitchDenseA * 2) / 3) + this.variant.ppShift + i * Math.round(width / Math.max(1, ppU)));
+			const xs = gapPlace(1, pitchDenseA, n(r.denseA), machineOf(r.denseA).w, ideals);
+			xs.forEach((x, i) => this.band(r.plantPowder, i, 1, x, 6, yDenseA + (large ? 3 : 4), 180));
+		}
+		// 採種 (上) → 栽培 (下)
+		this.band(r.seed, 0, seedU, 0, pitchSeed, ySeedU);
+		this.band(r.plant, 0, plantU, 0, pitchPlant, yPlantU);
+		// 鋼 → 部品 → 製品 (縦直接)。貯蔵箱は製品機械1台に1箱
+		this.band(r.steel, 0, n(r.steel), 3, pitchSteel, ySteel);
+		this.band(r.part, 0, n(r.part), 3, pitchSteel, yPart);
+		for (let u = 0; u < n(r.target); u++) {
+			this.band(r.target, u, 1, u * pitchPack + 6, 6, yPack);
+			const stash = { x: this.offsetX + u * pitchPack + 12, y: yPack };
+			this.stashPos.push(stash);
+			this.placeFacility(PROTOCOL_STASH, stash.x, stash.y);
+		}
+		// 下部: 採種 → 栽培。採種帯は包装帯と高さが重なるため、包装機と
+		// 貯蔵箱の隙間へ置く (台数が変わっても重ならないため)。
+		{
+			const obstacles: [number, number][] = [];
+			for (let u = 0; u < n(r.target); u++) {
+				obstacles.push([u * pitchPack + 6, u * pitchPack + 6 + machineOf(r.target).w]);
+				obstacles.push([u * pitchPack + 12, u * pitchPack + 15]);
+			}
+			obstacles.sort((a, b) => a[0] - b[0]);
+			const intervals: [number, number][] = [];
+			let cursor = 0;
+			for (const [lo, hi] of obstacles) {
+				if (lo - cursor >= machineOf(r.seed).w) intervals.push([cursor, lo - machineOf(r.seed).w]);
+				cursor = Math.max(cursor, hi);
+			}
+			if (width - cursor >= machineOf(r.seed).w) intervals.push([cursor, width - machineOf(r.seed).w]);
+			const lowerSeed = n(r.seed) - seedU;
+			const ideals = Array.from({ length: lowerSeed }, (_, i) => i * pitchSeed);
+			const placed: number[] = [];
+			for (const ideal of ideals) {
+				let best: number | null = null;
+				for (const [lo, hi] of intervals) {
+					const x = Math.min(hi, Math.max(lo, ideal));
+					if (placed.some((q) => Math.abs(q - x) < machineOf(r.seed).w)) continue;
+					if (best === null || Math.abs(x - ideal) < Math.abs(best - ideal)) best = x;
+				}
+				placed.push(best ?? ideal);
+			}
+			placed.forEach((x, i) => this.band(r.seed, seedU + i, 1, x, pitchSeed, ySeedL));
+		}
+		this.band(r.plant, plantU, n(r.plant) - plantU, 0, pitchPlant, yPlantL);
+		this.band(r.denseB, 0, n(r.denseB), 0, pitchDenseB, yDenseB, 180);
+		{
+			const lower = n(r.plantPowder) - ppU;
+			const ideals = Array.from({ length: lower }, (_, i) => Math.floor(width / 4) + this.variant.ppShift + i * 2 * pitchDenseB);
+			const xs = gapPlace(0, pitchDenseB, n(r.denseB), machineOf(r.denseB).w, ideals);
+			xs.forEach((x, i) => this.band(r.plantPowder, ppU + i, 1, x, 9, yDenseB + 3));
+		}
+		// 粉末B・中間Bは2台1組で並べる。最後の組は核心・右端を避けて寄せる
+		const groups = Math.ceil(n(r.powderB) / 2);
+		for (let i = 0; i < groups; i++) {
+			let fx = i * pitchFerrGroup;
+			if (i === groups - 1 && groups > 2) {
+				fx = Math.min(fx, width - 14 + (this.fixedHub ? 0 : 2));
+			}
+			this.band(r.powderB, i * 2, Math.min(2, n(r.powderB) - i * 2), fx, 3, yPowderB, 180);
+			this.band(r.midB, i * 2, Math.min(2, n(r.midB) - i * 2), fx, 3, yMidB, 180);
+		}
+		if (this.pendingBottomHub) {
+			sources.push(...this.pendingBottomHub());
+			this.pendingBottomHub = null;
+		}
+		return sources;
+	}
+
+	build(): LayoutResult {
+		const sources = this.layoutFromPlan();
+		if (this.violations.length > 0) {
+			// 配置重複がある候補は配線しても完成しない。候補探索を
+			// 速く回すため、配線・送電を省いてそのまま返す。
+			return this.finishLayout([]);
+		}
+		if (this.variant.flex) {
+			this.makeLanesFlex(sources);
+		} else {
+			this.makeLanes();
+			this.supplyLanes(sources);
+			this.deliveryLanes(this.stashPos);
+		}
+		this.routeAll();
+		let { pylons, uncovered } = this.placePylons();
+		for (let i = 0; i < 4 && uncovered.length > 0; i++) {
+			if (!this.repairPylon(uncovered)) break;
+			({ pylons, uncovered } = this.placePylons());
+		}
+		if (uncovered.length > 0) {
+			this.violations.push(`送電できない機械が${uncovered.length}台あります`);
+		}
+		return this.finishLayout(pylons);
+	}
+
+	private finishLayout(pylons: { facility: typeof ELECTRIC_PYLON; x: number; y: number }[]): LayoutResult {
+		for (const p of pylons) {
+			this.facilities.push({ facility: p.facility, x: p.x, y: p.y, rotation: 0 });
+		}
+		// ベルト施設へ変換
+		for (let idx = 0; idx < this.cellAxes.length; idx++) {
+			const axes = this.cellAxes[idx];
+			if (!axes || axes.length === 0) continue;
+			const x = this.gridMinX + (idx % this.gridW);
+			const y = this.gridMinY + ((idx / this.gridW) | 0);
+			this.facilities.push(this.beltFacility(x, y, axes));
+		}
+		// 配線されなかった搬出口は置かない。核心ポート供給に置き換わって
+		// 余った搬出口を残すと、手動側で「何も接続されていません」と
+		// 警告され、自動の問題0と食い違う。
+		{
+			// 接続判定は手動側と同じ: 前のベルトの入力ポートが搬出口と向かい合うこと。
+			// ベルトが前を通っているだけ (向き不一致) の搬出口も未接続として除く
+			const beltInputs = new Map<number, Set<Direction>>();
+			for (const pf of this.facilities) {
+				if (!("patterns" in pf.facility)) continue;
+				const pattern = pf.facility.patterns[pf.conveyorPatternIndex ?? 0] ?? pf.facility.patterns[0];
+				if (!pattern) continue;
+				const dirs = beltInputs.get(key(pf.x, pf.y)) ?? new Set<Direction>();
+				for (const c of pattern) dirs.add(rotateDirection(c.from, pf.rotation));
+				beltInputs.set(key(pf.x, pf.y), dirs);
+			}
+			this.facilities = this.facilities.filter((pf) => {
+				if (pf.facility.id !== "Depot Unloader") return true;
+				const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+				const cx = pf.x + ((w - 1) >> 1);
+				const cy = pf.y + ((h - 1) >> 1);
+				const outDir = rotateDirection("bottom", pf.rotation);
+				const d = DELTA[outDir];
+				return beltInputs.get(key(cx + d.dx, cy + d.dy))?.has(OPP[outDir]) ?? false;
+			});
+		}
+		// 原点へ正規化。固定ハブは境界を跨いで半分が範囲外に出るため、
+		// 原点は設置範囲の角 (0,0) に固定し、範囲外の半分は外接に
+		// 数えない (部品の座標自体は負のまま残し、描画で半分が
+		// 範囲外へ出る形を見せる)。
+		let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+		for (const pf of this.facilities) {
+			const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+			minX = Math.min(minX, pf.x); minY = Math.min(minY, pf.y);
+			maxX = Math.max(maxX, pf.x + w - 1); maxY = Math.max(maxY, pf.y + h - 1);
+		}
+		if (this.fixedHub) {
+			minX = 0;
+			minY = 0;
+		}
+		for (const pf of this.facilities) {
+			pf.x -= minX;
+			pf.y -= minY;
+		}
+		for (const inst of this.instances) {
+			inst.x -= minX;
+			inst.y -= minY;
+		}
+		const machines: MachineInstance[] = this.instances.map((inst) => ({
+			recipe: inst.recipe,
+			index: inst.index,
+			stage: 0,
+			x: inst.x,
+			y: inst.y,
+			w: inst.w,
+			h: inst.h,
+			rotation: inst.rotation,
+			utilization: inst.utilization,
+			surplusRate: 0,
+		}));
+		const connections: ConnectionRecord[] = this.lanes.map((l) => ({
+			item: l.item,
+			flow: l.flow,
+			kind: l.kind,
+			beltCells: l.cells?.length ?? 0,
+			horizontalRun: false,
+		}));
+		return {
+			plan: this.plan,
+			facilities: this.facilities,
+			machines,
+			connections,
+			core: { x: this.corePos.x - minX, y: this.corePos.y - minY },
+			pylons: pylons.map((p) => ({ facility: p.facility, x: p.x - minX, y: p.y - minY })),
+			width: maxX - minX + 1,
+			height: maxY - minY + 1,
+			maxBeltRun: Math.max(0, ...this.lanes.map((l) => l.cells?.length ?? 0)),
+			horizontalRunCount: 0,
+			violations: this.violations,
+			hubPattern: this.patternId,
+		};
+	}
+
+	private beltFacility(x: number, y: number, cellAxes: BeltAxis[]): PlacedFacility {
+		const cell = { x, y };
+		// 同一軸の複数レーン (合流済み) は1軸に集約してから施設を選ぶ
+		const axes = this.collapseAxes(cellAxes) ?? cellAxes;
+		// ブリッジ: 直交する直進2軸
+		if (
+			axes.length === 2 &&
+			axes.every((ax) => OPP[ax.from] === ax.to) &&
+			axes.some((ax) => ax.to === "top" || ax.to === "bottom") &&
+			axes.some((ax) => ax.to === "left" || ax.to === "right")
+		) {
+			const v = axes.find((ax) => ax.to === "top" || ax.to === "bottom")!;
+			const h = axes.find((ax) => ax.to === "left" || ax.to === "right")!;
+			const rotation: Rotation =
+				v.to === "top" && h.to === "right" ? 0 :
+				v.to === "bottom" && h.to === "right" ? 90 :
+				v.to === "bottom" && h.to === "left" ? 180 : 270;
+			return { facility: BRIDGE, x: cell.x, y: cell.y, rotation, conveyorPatternIndex: 0 };
+		}
+		// 分流器: 入力1・出力複数
+		const froms = new Set(axes.map((ax) => ax.from));
+		const tos = new Set(axes.map((ax) => ax.to));
+		if (axes.length > 1 && froms.size === 1) {
+			for (const rotation of [0, 90, 180, 270] as Rotation[]) {
+				const pattern = SPLITTER.patterns[0]!;
+				const ok = axes.every((ax) =>
+					pattern.some((c) => rotateDirection(c.from, rotation) === ax.from && rotateDirection(c.to, rotation) === ax.to));
+				if (ok) return { facility: SPLITTER, x: cell.x, y: cell.y, rotation, conveyorPatternIndex: 0 };
+			}
+		}
+		if (axes.length > 1 && tos.size === 1) {
+			for (const rotation of [0, 90, 180, 270] as Rotation[]) {
+				const pattern = CONVERGER.patterns[0]!;
+				const ok = axes.every((ax) =>
+					pattern.some((c) => rotateDirection(c.from, rotation) === ax.from && rotateDirection(c.to, rotation) === ax.to));
+				if (ok) return { facility: CONVERGER, x: cell.x, y: cell.y, rotation, conveyorPatternIndex: 0 };
+			}
+		}
+		const ax = axes[0]!;
+		for (const rotation of [0, 90, 180, 270] as Rotation[]) {
+			for (let i = 0; i < BELT.patterns.length; i++) {
+				const c = BELT.patterns[i]![0]!;
+				if (rotateDirection(c.from, rotation) === ax.from && rotateDirection(c.to, rotation) === ax.to) {
+					return { facility: BELT, x: cell.x, y: cell.y, rotation, conveyorPatternIndex: i };
+				}
+			}
+		}
+		return { facility: BELT, x: cell.x, y: cell.y, rotation: 0, conveyorPatternIndex: 0 };
+	}
+}
+
+/**
+ * 共有幹線方式でレイアウトを作る。対象外プランでは null。
+ * 台数・組み合わせが変わっても壊れないよう、配線方式 (自由ポート割当て /
+ * 固定スロット) と内容幅・チャネル幅・配線順序の候補を決定的な順序で
+ * 試し、監査0の最初の候補を採用する。既知の規模 (6/分・18/分) では
+ * 先頭候補で完成するため従来配置と一致する。候補は上限付きで、時間予算
+ * には依存しない。
+ */
+export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "wuling-city-free"): LayoutResult | null {
+	if (!isBusPlan(plan)) return null;
+	// サブ協約核心はハブ1辺のみで、この幹線方式のL字前提 (上+左) が
+	// 成立しない。L字のまま出さず、汎用経路 (上辺のみ供給) へ落とす。
+	if (hubPattern(patternId).placement === "fixed-perimeter" && hubPattern(patternId).edges.length < 2) return null;
+	const fixed = hubPattern(patternId).placement === "fixed-perimeter";
+	const large = plan.totalMachines > 40;
+	const primaryFlex = fixed && large;
+	const base = { widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0 };
+	// 候補の順序は外周面積が増えないものを先にする。台数が基本単位の
+	// 倍数でない規模では帯ピッチのずれで配線が最後の数本で詰まるため、
+	// チャネルを1行広げる (gapBonus) 候補と、植物ループの上下分割・
+	// 内容幅をずらしてピッチの位相を変える候補を、面積が増える候補
+	// (splitShift+1 / widthBonus+3) より先に試す。配置重複になる
+	// 候補は配線前に即座に落ちるため、試すコストは小さい。
+	const candidates: BusVariant[] = [
+		{ ...base, flex: primaryFlex },
+		{ ...base, flex: primaryFlex, splitShift: -1, gapBonus: 1 },
+		{ ...base, flex: primaryFlex, widthBonus: -2, gapBonus: 1 },
+		{ ...base, flex: primaryFlex, gapBonus: 1 },
+		{ ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1 },
+		{ ...base, flex: !primaryFlex },
+		{ ...base, flex: primaryFlex, assignQuad: 0 },
+		{ ...base, flex: primaryFlex, seed: 1 },
+		{ ...base, flex: primaryFlex, widthBonus: 3, gapBonus: 1 },
+		{ ...base, flex: primaryFlex, seed: 2 },
+		{ ...base, flex: primaryFlex, assignQuad: 0, seed: 1 },
+		{ ...base, flex: primaryFlex, densePitchBonus: 1, seed: 4 },
+	];
+	let best: LayoutResult | null = null;
+	let bestScore = Infinity;
+	for (const variant of candidates) {
+		const result = new BusBuilder(plan, patternId, variant).build();
+
+		const audit = auditLayout(result).length;
+		const score = (audit + result.violations.length) * 100000 + result.width * result.height;
+		if (score < bestScore) {
+			best = result;
+			bestScore = score;
+		}
+		if (audit === 0 && result.violations.length === 0) return result;
+		// 区画上限を大きく超える規模では候補を増やしても収まらない
+		if (result.width > 84 || result.height > 84) break;
+	}
+	return best;
+}

@@ -44,6 +44,22 @@ export const ITEMS = [
 	{ id: "Steel Part", name: "鋼製部品" },
 
 	{ id: "HC Valley Battery", name: "大容量谷地バッテリー" },
+
+	{ id: "Buckflower", name: "蕎花" },
+	{ id: "Buckflower Seed", name: "蕎花の種" },
+	{ id: "Buckflower Powder", name: "蕎花粉末" },
+	{ id: "Ground Buckflower Powder", name: "蕎花細粉" },
+	{ id: "Citrome", name: "シトローム" },
+	{ id: "Citrome Seed", name: "シトロームの種" },
+	{ id: "Citrome Powder", name: "シトローム粉末" },
+	{ id: "Ground Citrome Powder", name: "シトローム細粉" },
+	{ id: "Steel Bottle", name: "鋼製ボトル" },
+	{ id: "Buck Capsule C", name: "蕎花カプセルⅠ" },
+	{ id: "Buck Capsule B", name: "蕎花カプセルⅡ" },
+	{ id: "Buck Capsule A", name: "蕎花カプセルⅢ" },
+	{ id: "Canned Citrome C", name: "シトロームの缶詰Ⅰ" },
+	{ id: "Canned Citrome B", name: "シトロームの缶詰Ⅱ" },
+	{ id: "Canned Citrome A", name: "シトロームの缶詰Ⅲ" },
 ] as const satisfies readonly ItemBase[];
 
 export type ItemId = (typeof ITEMS)[number]["id"];

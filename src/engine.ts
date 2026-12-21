@@ -285,8 +285,14 @@ export interface RecipePlan {
 	recipe: Recipe;
 	/** 台数 */
 	count: number;
-	/** 稼働率 (0..1)。採用構成は釣り合い構成のため常に 1 */
+	/** 稼働率 (0..1)。釣り合い構成では常に 1、正確レート構成では平均値 */
 	utilization: number;
+	/**
+	 * 台ごとの稼働率 (正確レート構成のみ)。平均を均等に割ると端数
+	 * フローが全台に散り、ポート容量を断片化させるため、可能な台は
+	 * 100%に寄せて端数を最後の1台へ集める。
+	 */
+	utilizations?: number[];
 	/**
 	 * 余剰生産レート (個/s)。要求レートは最低値として扱うため、要求を
 	 * 超える生産は「余り」ではなく正当な出力であり、この値は常に 0。
@@ -403,6 +409,49 @@ export function planProduction(target: ItemId, requestedPerMin: number): Product
 		recipes,
 		rawInputs,
 		surplus,
+		totalMachines,
+		totalPower,
+	};
+}
+
+/**
+ * 指定レートちょうどの生産プランを作る。
+ *
+ * 釣り合い構成 (基本単位の整数倍) が1区画に収まらない・完成しない
+ * 場合の代替候補。台数は正確な必要台数を切り上げ、稼働率を絞って
+ * 指定レートに合わせる。台ごとの稼働率は均等割りにせず、可能な台を
+ * 100%に寄せて端数を最後の1台へ集める (端数フローの分散防止)。
+ */
+export function planProductionExact(target: ItemId, requestedPerMin: number): ProductionPlan {
+	const base = planProduction(target, requestedPerMin);
+	const rate = new Fraction(requestedPerMin, 60);
+	const { machineCounts, rawRates } = propagate(target, rate);
+	const recipes: RecipePlan[] = [];
+	let totalMachines = 0;
+	let totalPower = 0;
+	for (const [recipe, countF] of machineCounts) {
+		const exact = countF.toNumber();
+		const count = Math.max(1, Math.ceil(exact - 1e-9));
+		const utilizations: number[] = [];
+		let remaining = exact;
+		for (let i = 0; i < count; i++) {
+			const u = Math.min(1, remaining);
+			utilizations.push(u);
+			remaining -= u;
+		}
+		recipes.push({ recipe, count, utilization: exact / count, utilizations, surplusRate: 0 });
+		totalMachines += count;
+		totalPower += count * getMachine(recipe.machineId).powerRequired;
+	}
+	return {
+		...base,
+		requestedRate: requestedPerMin / 60,
+		outputRate: requestedPerMin / 60,
+		balanced: false,
+		balancedScale: 1,
+		recipes,
+		rawInputs: [...rawRates.entries()].map(([item, r]) => ({ item, rate: r.toNumber() })),
+		surplus: [],
 		totalMachines,
 		totalPower,
 	};

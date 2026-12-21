@@ -31,6 +31,7 @@ import { getRotatedDimensions, rotateDirection } from "./utils";
 import { BELT_RATE, itemName } from "./data";
 import { RECIPES, type Recipe } from "./recipe_data";
 import { ITEMS, type ItemId } from "./item_data";
+import { HUB_PATTERNS, hubPattern, type HubPatternId } from "./hub";
 
 /* ------------------------------------------------------------------ */
 /* 施設カタログ                                                        */
@@ -108,11 +109,301 @@ export function findOverlaps(placements: readonly PlacedFacility[]): { a: number
 	return pairs;
 }
 
-/** 配置全体の外接矩形と施設数の内訳 */
+/* ------------------------------------------------------------------ */
+/* ベルト配線ストローク                                                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * ドラッグ配線の1ストローク。経路をスタックで持ち、次を守る:
+ * - 引き返したら、その分は回収する (逆向きに設置しない)
+ * - 既存のベルトは上書きしない (向きを書き換えない)
+ * - 既存の直進ベルトと直交して交差したら、ベルトブリッジに変えて
+ *   既存の流れと新しい流れの両方を通す
+ * - 逆向き・曲がりなど、通れない既存ベルトや施設のマスへは進まない
+ *   (手前の自作ベルトはその方向を向いて終わる)
+ * 向きを書き換えるのは、このストロークで作ったベルトだけ。
+ */
+export class BeltStroke {
+	private readonly placements: PlacedFacility[];
+	private readonly armed: Facility;
+	private readonly armedRotation: Rotation;
+	private readonly armedPattern: number;
+	private readonly ensureHistory: () => void;
+	private path: {
+		x: number;
+		y: number;
+		kind: "created" | "existing" | "bridge" | "anchor";
+		placement: PlacedFacility | null;
+		/** このマスへ入ってきた移動方向 (開始マスは null) */
+		travel: Direction | null;
+		/** ブリッジ化前の姿 (引き返しで戻す) */
+		snapshot: { facility: Facility; rotation: Rotation; conveyorPatternIndex: number } | null;
+	}[] = [];
+	private blocked: { x: number; y: number } | null = null;
+
+	constructor(
+		placements: PlacedFacility[],
+		armed: Facility,
+		armedRotation: Rotation,
+		armedPattern: number,
+		ensureHistory: () => void,
+	) {
+		this.placements = placements;
+		this.armed = armed;
+		this.armedRotation = armedRotation;
+		this.armedPattern = armedPattern;
+		this.ensureHistory = ensureHistory;
+	}
+
+	/** 現在の経路末端 (指がいるマス)。無ければ null */
+	get last(): { x: number; y: number } | null {
+		const tail = this.path[this.path.length - 1];
+		return tail ? { x: tail.x, y: tail.y } : null;
+	}
+
+	/** 経路末端の自作ベルト (選択表示用)。無ければ null */
+	get lastCreated(): PlacedFacility | null {
+		for (let i = this.path.length - 1; i >= 0; i--) {
+			if (this.path[i].kind === "created") return this.path[i].placement;
+		}
+		return null;
+	}
+
+	private hitAt(x: number, y: number): PlacedFacility | null {
+		for (const pf of this.placements) {
+			const r = facilityRect(pf);
+			if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return pf;
+		}
+		return null;
+	}
+
+	private static opposite(d: Direction): Direction {
+		return d === "top" ? "bottom" : d === "bottom" ? "top" : d === "left" ? "right" : "left";
+	}
+
+	private static connsOf(pf: PlacedFacility): { from: Direction; to: Direction }[] {
+		if (!("patterns" in pf.facility)) return [];
+		const pattern = pf.facility.patterns[pf.conveyorPatternIndex ?? 0] ?? pf.facility.patterns[0];
+		return pattern.map((c) => ({ from: rotateDirection(c.from, pf.rotation), to: rotateDirection(c.to, pf.rotation) }));
+	}
+
+	/** 単一フローの施設で from->to になる回転とパターン */
+	private static orientationFor(f: Facility, from: Direction, to: Direction): { rotation: Rotation; pattern: number } | null {
+		if (!("patterns" in f)) return null;
+		for (const rotation of [0, 90, 180, 270] as Rotation[]) {
+			for (let pi = 0; pi < f.patterns.length; pi++) {
+				if (f.patterns[pi].length !== 1) continue;
+				const c = f.patterns[pi][0];
+				if (rotateDirection(c.from, rotation) === from && rotateDirection(c.to, rotation) === to) {
+					return { rotation, pattern: pi };
+				}
+			}
+		}
+		return null;
+	}
+
+	/** 自作ベルトの向きを entry 側から travel 方向へ向ける */
+	private orientCreated(cell: (typeof this.path)[number], travel: Direction): void {
+		if (cell.kind !== "created" || !cell.placement) return;
+		if (cell.placement.facility.id !== "Belt Conveyor") return;
+		const entry = cell.travel ? BeltStroke.opposite(cell.travel) : BeltStroke.opposite(travel);
+		const o = BeltStroke.orientationFor(cell.placement.facility, entry, travel);
+		if (o) {
+			cell.placement.rotation = o.rotation;
+			cell.placement.conveyorPatternIndex = o.pattern;
+		}
+	}
+
+	/** 既存コンベアを travel 方向に通れるか。直交する直進ベルトはブリッジ化 */
+	private passKind(pf: PlacedFacility, travel: Direction): "pass" | "bridge" | null {
+		const conns = BeltStroke.connsOf(pf);
+		if (conns.some((c) => c.from === BeltStroke.opposite(travel) && c.to === travel)) return "pass";
+		if (pf.facility.id === "Belt Conveyor" && conns.length === 1) {
+			const c = conns[0];
+			const straight = BeltStroke.opposite(c.from) === c.to;
+			const perpendicular = (c.to === "top" || c.to === "bottom") !== (travel === "top" || travel === "bottom");
+			if (straight && perpendicular) return "bridge";
+		}
+		return null;
+	}
+
+	/** 既存直進ベルトを、新しい流れと交差するブリッジに変える */
+	private convertToBridge(pf: PlacedFacility, travel: Direction): void {
+		const bridge = CONVEYORS.find((c) => c.id === "Belt Bridge")!;
+		const existing = BeltStroke.connsOf(pf)[0];
+		const vTo = existing.to === "top" || existing.to === "bottom" ? existing.to : travel;
+		const hTo = existing.to === "left" || existing.to === "right" ? existing.to : travel;
+		this.ensureHistory();
+		pf.facility = bridge;
+		pf.rotation = vTo === "top" && hTo === "right" ? 0 : vTo === "bottom" && hTo === "right" ? 90 : vTo === "bottom" && hTo === "left" ? 180 : 270;
+		pf.conveyorPatternIndex = 0;
+	}
+
+	/** 指を置いたマスから開始する */
+	start(x: number, y: number): void {
+		const hit = this.hitAt(x, y);
+		if (hit && isConveyorFacility(hit.facility)) {
+			this.path = [{ x, y, kind: "existing", placement: hit, travel: null, snapshot: null }];
+			return;
+		}
+		if (!hit && canPlace(this.placements, this.armed, x, y, this.armedRotation)) {
+			this.ensureHistory();
+			const pf: PlacedFacility = { facility: this.armed, x, y, rotation: this.armedRotation };
+			if (isConveyorFacility(this.armed)) pf.conveyorPatternIndex = this.armedPattern;
+			this.placements.push(pf);
+			this.path = [{ x, y, kind: "created", placement: pf, travel: null, snapshot: null }];
+			return;
+		}
+		// 施設の上など、置けないマスから始めたらそこを起点 (アンカー) にする
+		this.path = [{ x, y, kind: "anchor", placement: null, travel: null, snapshot: null }];
+	}
+
+	/** 指のマスまで経路を伸ばす/引き返す */
+	moveTo(x: number, y: number): void {
+		let guard = 0;
+		while (this.path.length > 0 && guard++ < 1000) {
+			const tail = this.path[this.path.length - 1];
+			if (tail.x === x && tail.y === y) {
+				this.blocked = null;
+				return;
+			}
+			const stepX = Math.sign(x - tail.x);
+			const nx = tail.x !== x ? tail.x + stepX : tail.x;
+			const ny = tail.x !== x ? tail.y : tail.y + Math.sign(y - tail.y);
+			if (!this.step(nx, ny)) return;
+		}
+	}
+
+	/** 隣のマスへ1歩。進めなければ false (そこで止まる) */
+	private step(nx: number, ny: number): boolean {
+		const tail = this.path[this.path.length - 1];
+		const travel: Direction = nx > tail.x ? "right" : nx < tail.x ? "left" : ny > tail.y ? "bottom" : "top";
+
+		// 引き返し: 1つ前のマスへ戻ったら末端を回収する
+		const prev = this.path[this.path.length - 2];
+		if (prev && prev.x === nx && prev.y === ny) {
+			this.popTail();
+			this.blocked = null;
+			return true;
+		}
+		// 経路の途中のマスへは入らない (自分のベルトを上書きしない)
+		if (this.path.some((c) => c.x === nx && c.y === ny)) {
+			this.orientCreated(tail, travel);
+			this.blocked = { x: nx, y: ny };
+			return false;
+		}
+		// 既存コンベア/ブリッジの中は直進しかできない (曲がると繋がらない)
+		if ((tail.kind === "existing" || tail.kind === "bridge") && tail.travel && travel !== tail.travel && this.path.length > 1) {
+			this.blocked = { x: nx, y: ny };
+			return false;
+		}
+		// 開始マスが既存コンベアなら、そこから出られる方向か先に確かめる
+		if ((tail.kind === "existing" || tail.kind === "bridge") && this.path.length === 1 && tail.placement) {
+			if (tail.kind === "bridge") {
+				const conns = BeltStroke.connsOf(tail.placement);
+				if (!conns.some((c) => c.to === travel)) {
+					this.blocked = { x: nx, y: ny };
+					return false;
+				}
+				tail.travel = travel;
+			} else {
+				const conns = BeltStroke.connsOf(tail.placement);
+				if (!conns.some((c) => c.to === travel)) {
+					if (this.passKind(tail.placement, travel) === "bridge") {
+						const snapshot = {
+							facility: tail.placement.facility,
+							rotation: tail.placement.rotation,
+							conveyorPatternIndex: tail.placement.conveyorPatternIndex ?? 0,
+						};
+						this.convertToBridge(tail.placement, travel);
+						tail.kind = "bridge";
+						tail.snapshot = snapshot;
+					} else {
+						this.blocked = { x: nx, y: ny };
+						return false;
+					}
+				}
+				tail.travel = travel;
+			}
+		}
+
+		const hit = this.hitAt(nx, ny);
+		if (!hit && canPlace(this.placements, this.armed, nx, ny, this.armedRotation)) {
+			this.ensureHistory();
+			this.orientCreated(tail, travel);
+			const pf: PlacedFacility = { facility: this.armed, x: nx, y: ny, rotation: this.armedRotation };
+			if (isConveyorFacility(this.armed)) pf.conveyorPatternIndex = this.armedPattern;
+			if (this.armed.id === "Belt Conveyor") {
+				const o = BeltStroke.orientationFor(this.armed, BeltStroke.opposite(travel), travel);
+				if (o) {
+					pf.rotation = o.rotation;
+					pf.conveyorPatternIndex = o.pattern;
+				}
+			}
+			this.placements.push(pf);
+			this.path.push({ x: nx, y: ny, kind: "created", placement: pf, travel, snapshot: null });
+			this.blocked = null;
+			return true;
+		}
+		if (hit && isConveyorFacility(hit.facility)) {
+			const kind = this.passKind(hit, travel);
+			if (kind === "pass") {
+				this.orientCreated(tail, travel);
+				this.path.push({ x: nx, y: ny, kind: "existing", placement: hit, travel, snapshot: null });
+				this.blocked = null;
+				return true;
+			}
+			if (kind === "bridge") {
+				const snapshot = {
+					facility: hit.facility,
+					rotation: hit.rotation,
+					conveyorPatternIndex: hit.conveyorPatternIndex ?? 0,
+				};
+				this.orientCreated(tail, travel);
+				this.convertToBridge(hit, travel);
+				this.path.push({ x: nx, y: ny, kind: "bridge", placement: hit, travel, snapshot });
+				this.blocked = null;
+				return true;
+			}
+		}
+		// 通れないマス: 既存は上書きせず、手前の自作ベルトだけその方向を向いて止まる
+		this.orientCreated(tail, travel);
+		this.blocked = { x: nx, y: ny };
+		return false;
+	}
+
+	/** 経路末端を回収する (自作は消し、ブリッジ化は元に戻す) */
+	private popTail(): void {
+		const tail = this.path.pop()!;
+		if (tail.kind === "created" && tail.placement) {
+			const idx = this.placements.indexOf(tail.placement);
+			if (idx >= 0) this.placements.splice(idx, 1);
+		} else if (tail.kind === "bridge" && tail.placement && tail.snapshot) {
+			tail.placement.facility = tail.snapshot.facility;
+			tail.placement.rotation = tail.snapshot.rotation;
+			tail.placement.conveyorPatternIndex = tail.snapshot.conveyorPatternIndex;
+		}
+		// 新しい末端は、入ってきた方向へ直進する向きに戻す
+		const next = this.path[this.path.length - 1];
+		if (next && next.travel) this.orientCreated(next, next.travel);
+	}
+}
+
+/**
+ * 配置全体の面積と施設数の内訳。
+ * 面積は2種類を分けて返す: area は外接矩形 (width×height)、
+ * hullArea は外周内面積 (外接矩形のうち、外側から到達できる空きを除いた分)。
+ * どちらか一方だけでは比較条件がずれるため、表示では両方を出す。
+ * 設置範囲外 (x<0 / y<0、固定ハブの範囲外の半分) はどちらにも数えない。
+ */
 export function summarizePlacements(placements: readonly PlacedFacility[]): {
 	width: number;
 	height: number;
 	area: number;
+	/** 外周内面積 (囲われた空きを含む) */
+	hullArea: number;
+	/** 外周内の空きセル数 */
+	emptyInHull: number;
 	totalFacilities: number;
 	/**
 	 * ベルトコンベア以外の施設数。ゲーム側の設置数上限の対象はこの合計で、
@@ -125,14 +416,41 @@ export function summarizePlacements(placements: readonly PlacedFacility[]): {
 	let maxX = 0;
 	let maxY = 0;
 	let nonBeltFacilities = 0;
+	const occupied = new Set<number>();
 	for (const pf of placements) {
 		counts[pf.facility.id] = (counts[pf.facility.id] ?? 0) + 1;
 		if (pf.facility.id !== "Belt Conveyor") nonBeltFacilities++;
 		const r = facilityRect(pf);
 		maxX = Math.max(maxX, r.x + r.w);
 		maxY = Math.max(maxY, r.y + r.h);
+		for (let y = Math.max(0, r.y); y < r.y + r.h; y++) {
+			for (let x = Math.max(0, r.x); x < r.x + r.w; x++) occupied.add(y * 4096 + x);
+		}
 	}
-	return { width: maxX, height: maxY, area: maxX * maxY, totalFacilities: placements.length, nonBeltFacilities, counts };
+	// 外接矩形の縁から到達できる空き = 外側。それ以外が外周内。
+	const outside = new Set<number>();
+	const queue: [number, number][] = [];
+	for (let x = 0; x < maxX; x++) for (const y of [0, maxY - 1]) queue.push([x, y]);
+	for (let y = 0; y < maxY; y++) for (const x of [0, maxX - 1]) queue.push([x, y]);
+	while (queue.length > 0) {
+		const [x, y] = queue.pop()!;
+		if (x < 0 || y < 0 || x >= maxX || y >= maxY) continue;
+		const k = y * 4096 + x;
+		if (outside.has(k) || occupied.has(k)) continue;
+		outside.add(k);
+		queue.push([x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]);
+	}
+	const hullArea = maxX * maxY - outside.size;
+	return {
+		width: maxX,
+		height: maxY,
+		area: maxX * maxY,
+		hullArea,
+		emptyInHull: hullArea - occupied.size,
+		totalFacilities: placements.length,
+		nonBeltFacilities,
+		counts,
+	};
 }
 
 /* ------------------------------------------------------------------ */
@@ -140,9 +458,20 @@ export function summarizePlacements(placements: readonly PlacedFacility[]): {
 /* ------------------------------------------------------------------ */
 
 /** export JSON の形式 (version 1) */
+/**
+ * 配置からハブパターンを推定する (パターン未指定の旧データ用)。
+ * 基礎があれば自由配置、基礎なしで部品が境界を跨いでいれば固定ハブ。
+ * 推定できない場合はUI既定の四号谷地・中枢とする。
+ */
+export function inferHubPattern(placements: readonly PlacedFacility[]): HubPatternId {
+	if (placements.some((pf) => pf.facility.id === "Depot Bus Port")) return "wuling-city-free";
+	return "valley-core-fixed";
+}
+
 export interface LayoutExport {
 	version: 1;
 	target: { itemId: string | null; ratePerMin: number | null };
+	hubPattern?: HubPatternId;
 	summary: {
 		width: number;
 		height: number;
@@ -160,6 +489,7 @@ export interface LayoutExport {
 		y: number;
 		rotation: Rotation;
 		conveyorPatternIndex?: number;
+		recipeKey?: string;
 	}[];
 }
 
@@ -168,11 +498,13 @@ export function exportLayout(
 	placements: readonly PlacedFacility[],
 	target: { itemId: string | null; ratePerMin: number | null },
 	checkProblems: number,
+	hubPatternId?: HubPatternId,
 ): LayoutExport {
 	const summary = summarizePlacements(placements);
 	return {
 		version: 1,
 		target,
+		hubPattern: hubPatternId ?? inferHubPattern(placements),
 		summary: { ...summary, checkProblems },
 		placements: placements.map((pf) => {
 			const entry: LayoutExport["placements"][number] = {
@@ -184,6 +516,7 @@ export function exportLayout(
 			if (isConveyorFacility(pf.facility)) {
 				entry.conveyorPatternIndex = pf.conveyorPatternIndex ?? 0;
 			}
+			if (pf.recipeKey) entry.recipeKey = pf.recipeKey;
 			return entry;
 		}),
 	};
@@ -195,7 +528,7 @@ const VALID_ROTATIONS: readonly number[] = [0, 90, 180, 270];
  * export JSON を検証して配置に復元する。
  * 検証エラー (形式・不明な施設ID・重なり) があれば Error を投げる (メッセージは日本語、複数件は改行区切り)。
  */
-export function importLayout(data: unknown): { placements: PlacedFacility[]; target: { itemId: string | null; ratePerMin: number | null } } {
+export function importLayout(data: unknown): { placements: PlacedFacility[]; target: { itemId: string | null; ratePerMin: number | null }; hubPattern: HubPatternId } {
 	if (typeof data !== "object" || data === null) {
 		throw new Error("JSONの形式が正しくありません（オブジェクトではありません）。");
 	}
@@ -220,7 +553,9 @@ export function importLayout(data: unknown): { placements: PlacedFacility[]; tar
 			errors.push(`${label}: 不明な施設IDです: ${String(e.facilityId)}`);
 			return;
 		}
-		if (typeof e.x !== "number" || typeof e.y !== "number" || !Number.isInteger(e.x) || !Number.isInteger(e.y) || e.x < 0 || e.y < 0) {
+		// 固定ハブ部品だけは境界を跨ぎ半分が範囲外 (負座標) になるのが実機の形
+		const allowNeg = facility.id === "Depot Bus Section" ? -6 : 0;
+		if (typeof e.x !== "number" || typeof e.y !== "number" || !Number.isInteger(e.x) || !Number.isInteger(e.y) || e.x < allowNeg || e.y < allowNeg) {
 			errors.push(`${label} (${facility.name}): 座標が不正です。`);
 			return;
 		}
@@ -229,6 +564,7 @@ export function importLayout(data: unknown): { placements: PlacedFacility[]; tar
 			return;
 		}
 		const pf: PlacedFacility = { facility, x: e.x, y: e.y, rotation: e.rotation as Rotation };
+		if (typeof e.recipeKey === "string") pf.recipeKey = e.recipeKey;
 		if (isConveyorFacility(facility) && "patterns" in facility) {
 			const pi = e.conveyorPatternIndex;
 			if (pi !== undefined) {
@@ -268,7 +604,10 @@ export function importLayout(data: unknown): { placements: PlacedFacility[]; tar
 			ratePerMin: typeof t.ratePerMin === "number" ? t.ratePerMin : null,
 		};
 	}
-	return { placements, target };
+	const hubPattern = HUB_PATTERNS.some((pat) => pat.id === root.hubPattern)
+		? (root.hubPattern as HubPatternId)
+		: inferHubPattern(placements);
+	return { placements, target, hubPattern };
 }
 
 /* ------------------------------------------------------------------ */
@@ -345,11 +684,16 @@ for (const r of RECIPES) {
 	recipesByMachine.set(r.machineId, list);
 }
 
+/** レシピの識別子。機械+生産物+材料で一意に決まる */
+export function recipeKeyOf(recipe: Recipe): string {
+	return `${recipe.machineId}|${recipe.producedItemId}|${recipe.ingredients.map((g) => `${g.itemId}x${g.count}`).join(",")}`;
+}
+
 /**
  * 配置全体の整合性チェックを実行する。
  * targetItemId が分かっている場合は、最終製品を作る機械のレシピ推定に使う。
  */
-export function checkIntegrity(placements: readonly PlacedFacility[], targetItemId?: string | null): CheckIssue[] {
+export function checkIntegrity(placements: readonly PlacedFacility[], targetItemId?: string | null, hubPatternId?: HubPatternId): CheckIssue[] {
 	const issues: CheckIssue[] = [];
 	const push = (severity: CheckIssue["severity"], category: CheckIssue["category"], message: string, facilities: number[]) => {
 		issues.push({ severity, category, message, facilities });
@@ -389,7 +733,7 @@ export function checkIntegrity(placements: readonly PlacedFacility[], targetItem
 	const connectedOutputs = new Map<number, Set<number>>();
 	// 倉庫搬出口 / 倉庫搬入口の付着状態。付着先は協約核心ではなく倉庫連結
 	// ハブ (基礎 / 稼働中の部品) で、核心自身のポートは直接の搬出入先になる。
-	const { activeHubs } = hubNetworkState(placements);
+	const { activeHubs } = hubNetworkState(placements, hubPatternId ?? inferHubPattern(placements));
 	const attachInfo = placements.map((_, i) => depotAttachState(map, placements, i, activeHubs));
 	// コンベアを介さない直接隣接 (施設同士のポートの向かい合い)。接続とはみなさない。
 	const directAdjacencies: { from: number; to: number; dir: Direction }[] = [];
@@ -456,6 +800,47 @@ export function checkIntegrity(placements: readonly PlacedFacility[], targetItem
 			[i],
 		);
 	});
+	// 固定配置それぞれのルール: 核心は1つ、固定ハブは辺が決まっていて
+	// 端から端まで常設 (最低限だけ置く形は無い)、自由配置は基礎が起点で
+	// 部品数にマップ別上限がある。
+	{
+		const pat = hubPattern(hubPatternId ?? inferHubPattern(placements));
+		const cores = placements.filter((pf) => pf.facility.id === "Agreement Core").length;
+		if (cores > 1) push("error", "occupancy", `協約核心は1エリアに1つだけ設置されます（現在${cores}個）。`, []);
+		const sections = placements.filter((pf) => pf.facility.id === "Depot Bus Section");
+		const bases = placements.filter((pf) => pf.facility.id === "Depot Bus Port");
+		if (pat.placement === "fixed-perimeter") {
+			if (bases.length > 0) push("error", "occupancy", `${pat.name}では倉庫連結ハブ基礎は存在しません（固定部品が既設です）。`, []);
+			const usesHub = sections.length > 0 || placements.some((pf) => pf.facility.id === "Depot Unloader" || pf.facility.id === "Depot Loader");
+			if (usesHub && placements.length > 0) {
+				let maxX = 0;
+				let maxY = 0;
+				for (const pf of placements) {
+					const r = facilityRect(pf);
+					maxX = Math.max(maxX, r.x + r.w);
+					maxY = Math.max(maxY, r.y + r.h);
+				}
+				const out = 4 - pat.insideDepth;
+				const topCover = new Array<boolean>(maxX).fill(false);
+				const leftCover = new Array<boolean>(maxY).fill(false);
+				for (let y = 0; y < Math.min(pat.insideDepth, maxY); y++) leftCover[y] = true;
+				for (const pf of sections) {
+					if (pf.rotation === 0 && pf.y === -out && pat.edges.includes("top")) {
+						for (let x = Math.max(pf.x, 0); x < Math.min(pf.x + 8, maxX); x++) topCover[x] = true;
+					} else if (pf.rotation === 90 && pf.x === -out && pat.edges.includes("left")) {
+						for (let y = Math.max(pf.y, 0); y < Math.min(pf.y + 8, maxY); y++) leftCover[y] = true;
+					} else {
+						push("error", "occupancy", `${label(placements.indexOf(pf))}: 固定ハブ部品は${pat.shape}に半分が範囲外の形で既設です（移動・追加はできません）。`, [placements.indexOf(pf)]);
+					}
+				}
+				if (pat.edges.includes("top") && topCover.some((c) => !c)) push("error", "occupancy", "固定ハブの上辺に欠けがあります（常設で端から端まで設置されています）。", []);
+				if (pat.edges.includes("left") && leftCover.some((c) => !c)) push("error", "occupancy", "固定ハブの左辺に欠けがあります（常設で端から端まで設置されています）。", []);
+			}
+		} else {
+			if (sections.length > 0 && bases.length === 0) push("error", "connection", `${pat.name}では倉庫連結ハブ基礎が起点として必要です。`, []);
+			if (pat.sectionLimit !== null && sections.length > pat.sectionLimit) push("error", "occupancy", `倉庫連結ハブ部品が${pat.name}の上限${pat.sectionLimit}個を超えています（${sections.length}個）。`, []);
+		}
+	}
 	const inLinksOf = (i: number): number[] => [...(connectedInputs.get(i) ?? [])];
 	const outLinksOf = (i: number): number[] => [...(connectedOutputs.get(i) ?? [])];
 	const machineIdxs = placements.map((pf, i) => (isMachineFacility(pf.facility) ? i : -1)).filter((i) => i >= 0);
@@ -482,7 +867,8 @@ export function checkIntegrity(placements: readonly PlacedFacility[], targetItem
 			if (hasInputs && inLinksOf(i).length === 0) {
 				push("error", "connection", `${label(i)}: 入力が1つも接続されていません。`, [i]);
 			}
-			if (hasOutputs && outLinksOf(i).length === 0) {
+			// 協約貯蔵箱は通電中に入力を倉庫へ転送するため、出力ベルトは必須ではない
+			if (f.id !== "Protocol Stash" && hasOutputs && outLinksOf(i).length === 0) {
 				push("error", "connection", `${label(i)}: 出力が1つも接続されていません。`, [i]);
 			}
 		}
@@ -575,6 +961,13 @@ export function checkIntegrity(placements: readonly PlacedFacility[], targetItem
 	const viable = new Map<number, Recipe[]>();
 	for (const m of machineIdxs) {
 		let candidates = recipesByMachine.get(placements[m].facility.id) ?? [];
+		// 自動生成から引き継いだレシピ設定があれば、それに固定する。
+		// 接続関係だけでは特定できない機械 (粉砕・採種・栽培) の誤警告を防ぐ
+		const knownKey = placements[m].recipeKey;
+		if (knownKey) {
+			const known = candidates.filter((r) => recipeKeyOf(r) === knownKey);
+			if (known.length > 0) candidates = known;
+		}
 		if (targetItemId && downstream.get(m)?.sinkReached) {
 			const forTarget = candidates.filter((r) => r.producedItemId === targetItemId);
 			if (forTarget.length > 0) candidates = forTarget;
@@ -1025,13 +1418,14 @@ export function checkIntegrity(placements: readonly PlacedFacility[], targetItem
 		} else if (!machineIdxs.some((m) => reached.has(m))) {
 			push("error", "completion", "協約核心・倉庫搬出口からの供給が、どの機械にも届いていません。", [...sources]);
 		}
-		const sinks = new Set([...coreIdxs, ...loaderIdxs.filter((i) => attachInfo[i]?.status === "attached")]);
+		// 協約貯蔵箱は倉庫への転送先なので、製品の搬入先として数える
+		const sinks = new Set([...coreIdxs, ...stashIdxs, ...loaderIdxs.filter((i) => attachInfo[i]?.status === "attached")]);
 		const anyDelivered = machineIdxs.some((m) => {
 			const reached = reachableFrom([m]);
 			return [...sinks].some((s) => s !== m && reached.has(s));
 		});
 		if (sinks.size > 0 && !anyDelivered) {
-			push("error", "completion", "生産物が協約核心の入力（または倉庫搬入口）まで届いていません。", machineIdxs.slice(0, 1));
+			push("error", "completion", "生産物が協約核心の入力（または倉庫搬入口・協約貯蔵箱）まで届いていません。", machineIdxs.slice(0, 1));
 		}
 		// 余りの逃げ先
 		const produced = new Map<ItemId, { rate: number; producers: number[] }>();
@@ -1066,4 +1460,317 @@ export function checkIntegrity(placements: readonly PlacedFacility[], targetItem
 	}
 
 	return issues;
+}
+
+/* ------------------------------------------------------------------ */
+/* 素材経路の追跡 (ハイライト用)                                       */
+/* ------------------------------------------------------------------ */
+
+/** 1つの素材が通る経路 (施設インデックスとリンクの集合) */
+export interface ItemRoute {
+	itemId: ItemId;
+	/** 経路に含まれる施設 (placements への添字)。ベルト・機械・搬出口など */
+	facilities: number[];
+	/** 経路に含まれるリンク (ポート同士の接続) */
+	links: { from: number; to: number; fromX: number; fromY: number; toX: number; toY: number }[];
+	/** 経路上の全ラインで素材が1種類に定まっているか */
+	determined: boolean;
+}
+
+/** 配置全体の素材経路解析結果 */
+export interface ItemRouteAnalysis {
+	/** 素材ごとの経路 */
+	routes: Map<ItemId, ItemRoute>;
+	/**
+	 * 施設ごとに「その施設に関係する素材」の一覧。
+	 * 機械は生産物が先頭、次に材料。ベルト等はそのラインを流れうる素材。
+	 * タップ時のハイライト対象の決定に使う。
+	 */
+	facilityItems: Map<number, ItemId[]>;
+}
+
+/**
+ * 配置全体について、素材ごとに「どの経路を通るか」を推定する。
+ *
+ * リンクをコンベア内部の結線で束ねた「ライン」(1ライン=1素材種) を単位に、
+ * 機械の候補レシピ (recipeKey があれば固定) の生産物・材料でラインの
+ * 素材候補を絞り込み、候補が減ったらレシピ候補も絞る、を固定点まで繰り返す。
+ * 協約核心・倉庫搬出口からの供給ラインも、下流の機械の材料から素材が定まる。
+ * ベルトブリッジの2軸は別ラインとして扱い、交差点で混ざらない。
+ */
+export function traceItemRoutes(
+	placements: readonly PlacedFacility[],
+	targetItemId?: string | null,
+	hubPatternId?: HubPatternId,
+): ItemRouteAnalysis {
+	const map = new FactoryMap();
+	for (const pf of placements) map.addFacility(pf);
+	const cellIndex = new Map<string, number>();
+	placements.forEach((pf, i) => {
+		const r = facilityRect(pf);
+		for (let dy = 0; dy < r.h; dy++) {
+			for (let dx = 0; dx < r.w; dx++) {
+				const k = `${r.x + dx},${r.y + dy}`;
+				if (!cellIndex.has(k)) cellIndex.set(k, i);
+			}
+		}
+	});
+	const { activeHubs } = hubNetworkState(placements, hubPatternId ?? inferHubPattern(placements));
+	const attachInfo = placements.map((_, i) => depotAttachState(map, placements, i, activeHubs));
+	const isSource = (i: number): boolean =>
+		placements[i].facility.id === "Agreement Core" ||
+		(placements[i].facility.id === "Depot Unloader" && attachInfo[i]?.status === "attached");
+	const isSink = (i: number): boolean =>
+		placements[i].facility.id === "Agreement Core" ||
+		(placements[i].facility.id === "Depot Loader" && attachInfo[i]?.status === "attached");
+
+	// リンク構築 (checkIntegrity と同じ規則: 施設同士の直接隣接は接続にしない)
+	const links: Link[] = [];
+	const inLinks = new Map<number, number[]>();
+	const outLinks = new Map<number, number[]>();
+	placements.forEach((pf, i) => {
+		for (const out of map.getOutputs(pf)) {
+			const { nx, ny } = neighborOf(out);
+			const j = cellIndex.get(`${nx},${ny}`);
+			if (j === undefined || j === i) continue;
+			const inp = map.getInputs(placements[j]).find((p) => p.x === nx && p.y === ny && p.dir === opposite(out.dir));
+			if (!inp) continue;
+			if (!isConveyorFacility(pf.facility) && !isConveyorFacility(placements[j].facility)) continue;
+			const li = links.length;
+			links.push({ from: i, fromPort: out, to: j, toPort: inp });
+			if (!outLinks.has(i)) outLinks.set(i, []);
+			outLinks.get(i)!.push(li);
+			if (!inLinks.has(j)) inLinks.set(j, []);
+			inLinks.get(j)!.push(li);
+		}
+	});
+	const inOf = (i: number): number[] => inLinks.get(i) ?? [];
+	const outOf = (i: number): number[] => outLinks.get(i) ?? [];
+
+	// リンクを「ライン」に束ねる (union-find)。
+	// コンベア内部は conn (from -> to) 単位で結び、ブリッジの2軸は混ぜない。
+	// 協約貯蔵箱は1箱1素材種なので入出力を全て同じラインにする。
+	// 機械は素材が変換されるため入出力を束ねない。
+	const parent = links.map((_, i) => i);
+	const find = (a: number): number => {
+		let root = a;
+		while (parent[root] !== root) root = parent[root];
+		while (parent[a] !== root) {
+			const next = parent[a];
+			parent[a] = root;
+			a = next;
+		}
+		return root;
+	};
+	const union = (a: number, b: number): void => {
+		const ra = find(a);
+		const rb = find(b);
+		if (ra !== rb) parent[rb] = ra;
+	};
+	placements.forEach((pf, i) => {
+		const f = pf.facility;
+		if (isConveyorFacility(f) && "patterns" in f) {
+			const pattern = f.patterns[pf.conveyorPatternIndex ?? 0] ?? f.patterns[0];
+			for (const c of pattern) {
+				const from = rotateDirection(c.from, pf.rotation);
+				const to = rotateDirection(c.to, pf.rotation);
+				const ins = inOf(i).filter((li) => links[li].toPort.dir === from);
+				const outs = outOf(i).filter((li) => links[li].fromPort.dir === to);
+				for (const a of ins) for (const b of outs) union(a, b);
+			}
+		} else if (f.id === "Protocol Stash") {
+			const all = [...inOf(i), ...outOf(i)];
+			for (let k = 1; k < all.length; k++) union(all[0], all[k]);
+		}
+	});
+	// ライン (root) ごとのリンク一覧と素材候補
+	const lineLinks = new Map<number, number[]>();
+	links.forEach((_, li) => {
+		const root = find(li);
+		if (!lineLinks.has(root)) lineLinks.set(root, []);
+		lineLinks.get(root)!.push(li);
+	});
+	const linePossible = new Map<number, Set<ItemId>>();
+	for (const root of lineLinks.keys()) linePossible.set(root, new Set(ALL_ITEM_IDS));
+	const lineOf = (li: number): Set<ItemId> => linePossible.get(find(li))!;
+	const intersectLine = (li: number, allowed: ReadonlySet<ItemId>): boolean => {
+		const set = lineOf(li);
+		let changed = false;
+		for (const item of [...set]) {
+			if (!allowed.has(item)) {
+				set.delete(item);
+				changed = true;
+			}
+		}
+		return changed;
+	};
+
+	// 機械の候補レシピ (recipeKey があれば固定、目標アイテムを搬入先へ
+	// 届ける機械はそのレシピに絞る)
+	const machineIdxs = placements.map((pf, i) => (isMachineFacility(pf.facility) ? i : -1)).filter((i) => i >= 0);
+	const viable = new Map<number, Recipe[]>();
+	for (const m of machineIdxs) {
+		let candidates = recipesByMachine.get(placements[m].facility.id) ?? [];
+		const knownKey = placements[m].recipeKey;
+		if (knownKey) {
+			const known = candidates.filter((r) => recipeKeyOf(r) === knownKey);
+			if (known.length > 0) candidates = known;
+		}
+		viable.set(m, [...candidates]);
+	}
+	if (targetItemId) {
+		// 搬入先 (核心・搬入口・貯蔵箱) へ届く機械のうち、目標を作れるものは絞る
+		const reachesSink = (start: number): boolean => {
+			const visited = new Set<number>();
+			const queue = [...outOf(start)];
+			while (queue.length > 0) {
+				const li = queue.shift()!;
+				if (visited.has(li)) continue;
+				visited.add(li);
+				const nxt = links[li].to;
+				if (placements[nxt].facility.id === "Protocol Stash" || isSink(nxt)) return true;
+				if (isConveyorFacility(placements[nxt].facility)) queue.push(...outOf(nxt));
+			}
+			return false;
+		};
+		for (const m of machineIdxs) {
+			const forTarget = (viable.get(m) ?? []).filter((r) => r.producedItemId === targetItemId);
+			if (forTarget.length > 0 && reachesSink(m)) viable.set(m, forTarget);
+		}
+	}
+
+	// ライン候補とレシピ候補の相互絞り込みを固定点まで繰り返す
+	for (let round = 0; round < 40; round++) {
+		let changed = false;
+		for (const m of machineIdxs) {
+			const recipes = viable.get(m) ?? [];
+			if (recipes.length === 0) continue;
+			const products = new Set<ItemId>(recipes.map((r) => r.producedItemId));
+			const ingredients = new Set<ItemId>();
+			for (const r of recipes) for (const g of r.ingredients) ingredients.add(g.itemId);
+			for (const li of outOf(m)) if (intersectLine(li, products)) changed = true;
+			for (const li of inOf(m)) if (intersectLine(li, ingredients)) changed = true;
+		}
+		for (const m of machineIdxs) {
+			const recipes = viable.get(m) ?? [];
+			if (recipes.length <= 1) continue;
+			const inLines = [...new Set(inOf(m).map((li) => lineOf(li)))].filter((s) => s.size > 0);
+			const outLines = [...new Set(outOf(m).map((li) => lineOf(li)))].filter((s) => s.size > 0);
+			const next = recipes.filter((r) => {
+				if (outLines.length > 0 && !outLines.some((s) => s.has(r.producedItemId))) return false;
+				for (const g of r.ingredients) {
+					if (inLines.length > 0 && !inLines.some((s) => s.has(g.itemId))) return false;
+				}
+				return true;
+			});
+			if (next.length > 0 && next.length !== recipes.length) {
+				viable.set(m, next);
+				changed = true;
+			}
+		}
+		if (!changed) break;
+	}
+
+	// 素材ごとの経路を組み立てる。
+	// ラインは「候補にその素材が残っている」だけでは入れない。
+	// 候補が1種類に定まったラインか、端点の機械がその素材を
+	// 生産/消費するラインだけを経路に入れ、供給ラインの過剰ハイライトを防ぐ。
+	const machineProducts = new Map<number, Set<ItemId>>();
+	const machineIngredients = new Map<number, Set<ItemId>>();
+	for (const m of machineIdxs) {
+		const recipes = viable.get(m) ?? [];
+		machineProducts.set(m, new Set(recipes.map((r) => r.producedItemId)));
+		const ings = new Set<ItemId>();
+		for (const r of recipes) for (const g of r.ingredients) ings.add(g.itemId);
+		machineIngredients.set(m, ings);
+	}
+	const routes = new Map<ItemId, ItemRoute>();
+	const ensureRoute = (item: ItemId): { facilities: Set<number>; links: ItemRoute["links"]; determined: boolean } => {
+		let entry = routes.get(item) as
+			| { facilities: Set<number>; links: ItemRoute["links"]; determined: boolean }
+			| undefined;
+		if (!entry) {
+			entry = { facilities: new Set(), links: [], determined: true };
+			routes.set(item, entry as unknown as ItemRoute);
+		}
+		return entry;
+	};
+	for (const [root, lis] of lineLinks) {
+		const possible = linePossible.get(root)!;
+		if (possible.size === 0) continue;
+		// ラインの端点施設 (機械・供給元・搬入先・貯蔵箱)
+		const endpoints = new Set<number>();
+		for (const li of lis) {
+			endpoints.add(links[li].from);
+			endpoints.add(links[li].to);
+		}
+		for (const item of possible) {
+			const endpointRelevant = [...endpoints].some(
+				(i) =>
+					machineProducts.get(i)?.has(item) ||
+					machineIngredients.get(i)?.has(item) ||
+					placements[i].facility.id === "Protocol Stash",
+			);
+			if (possible.size > 1 && !endpointRelevant) continue;
+			// 候補が複数残るラインは、端点でその素材が確定している場合だけ入れる。
+			// 例: 供給ラインは下流機械の材料が1種類に定まれば候補も1種類になる。
+			// 2材料機械への供給ラインのように候補が2種類残る場合は、
+			// どちらの材料か決められないため、両方の経路に薄く含めるのではなく
+			// determined=false として含める (表示側で区別できる)。
+			const entry = ensureRoute(item);
+			if (possible.size > 1) entry.determined = false;
+			for (const li of lis) {
+				entry.facilities.add(links[li].from);
+				entry.facilities.add(links[li].to);
+				entry.links.push({
+					from: links[li].from,
+					to: links[li].to,
+					fromX: links[li].fromPort.x,
+					fromY: links[li].fromPort.y,
+					toX: links[li].toPort.x,
+					toY: links[li].toPort.y,
+				});
+			}
+		}
+	}
+	// 生産/消費する機械自体も経路に含める (出力未接続でも分かるように)
+	for (const m of machineIdxs) {
+		for (const item of machineProducts.get(m) ?? []) ensureRoute(item).facilities.add(m);
+		for (const item of machineIngredients.get(m) ?? []) ensureRoute(item).facilities.add(m);
+	}
+	for (const [item, route] of routes) {
+		routes.set(item, {
+			itemId: item,
+			facilities: [...(route.facilities as unknown as Set<number>)].sort((a, b) => a - b),
+			links: route.links,
+			determined: route.determined,
+		});
+	}
+
+	// 施設ごとの関係素材 (タップ時の対象決定用)
+	const facilityItems = new Map<number, ItemId[]>();
+	const addFacilityItem = (i: number, item: ItemId): void => {
+		const list = facilityItems.get(i) ?? [];
+		if (!list.includes(item)) list.push(item);
+		facilityItems.set(i, list);
+	};
+	for (const m of machineIdxs) {
+		for (const item of machineProducts.get(m) ?? []) addFacilityItem(m, item);
+		for (const item of machineIngredients.get(m) ?? []) addFacilityItem(m, item);
+	}
+	placements.forEach((pf, i) => {
+		if (isMachineFacility(pf.facility) || isPowerFacility(pf.facility)) return;
+		// ベルト・貯蔵箱・搬出口/搬入口・核心は、接続ラインの候補が
+		// 少ない順に並べる (定まっている素材を先に選べるように)
+		const lineSets = [...new Set([...inOf(i), ...outOf(i)].map((li) => lineOf(li)))]
+			.filter((s) => s.size > 0)
+			.sort((a, b) => a.size - b.size);
+		for (const set of lineSets) {
+			// 候補が多すぎるライン (供給元直後で未確定など) は対象にしない
+			if (set.size > 4) continue;
+			for (const item of set) addFacilityItem(i, item);
+		}
+	});
+
+	return { routes, facilityItems };
 }

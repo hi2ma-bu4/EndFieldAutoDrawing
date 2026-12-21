@@ -324,6 +324,10 @@ export const WAREHOUSES = [
 		restriction: "warehouse_link_hub_side",
 	},
 	{
+		// 協約貯蔵箱: 3x3・電力5・入力3/出力3。通電中は倉庫へ転送でき、
+		// 分流・合流・溢れ吸収にも使える。1箱1アイテム種が原則。
+		// (2x2という情報は量産コピーサイト由来の誤り。詳細は
+		// docs/protocol-stash-spec.md)
 		id: "Protocol Stash",
 		name: "協約貯蔵箱",
 		w: 3,
@@ -377,4 +381,6 @@ export interface PlacedFacility {
 	y: number;
 	rotation: Rotation;
 	conveyorPatternIndex?: number;
+	/** 機械に設定されたレシピの識別子 (manual.recipeKeyOf)。自動生成からの引き継ぎで保持する */
+	recipeKey?: string;
 }
