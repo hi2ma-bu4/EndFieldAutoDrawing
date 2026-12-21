@@ -4966,7 +4966,7 @@ function isBusPlan(plan) {
   return plan.totalMachines >= 30 && deriveBusRoles(plan) !== null;
 }
 var BusBuilder = class {
-  constructor(plan, patternId = "wuling-city-free", variant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0 }) {
+  constructor(plan, patternId = "wuling-city-free", variant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0 }) {
     this.plan = plan;
     this.patternId = patternId;
     this.variant = variant;
@@ -6231,7 +6231,7 @@ var BusBuilder = class {
       // 高密度A帯の隙間に植物粉末機 (幅3) が入るピッチを確保する
       1 + machineOf(r.denseA).w + Math.max(0, n(r.denseA) - 1) * (machineOf(r.denseA).w + 3)
     ) + this.variant.widthBonus;
-    const yPowderA = this.fixedHub && large ? 4 : 6;
+    const yPowderA = (this.fixedHub && large ? 4 : 6) + this.variant.topGap;
     const yDenseA = yPowderA + machineOf(r.powderA).h + 1 + (this.fixedHub && large ? 1 : 2) + this.variant.gapBonus;
     const ySeedU = yDenseA + machineOf(r.denseA).h + 1;
     const yPlantU = ySeedU + machineOf(r.seed).h + 1;
@@ -6548,20 +6548,32 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
   const fixed = hubPattern(patternId).placement === "fixed-perimeter";
   const large = plan.totalMachines > 40;
   const primaryFlex = fixed && large;
-  const base = { widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0 };
+  const base = { widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0 };
+  const perturbations = [
+    { splitShift: -1, gapBonus: 1 },
+    { widthBonus: -2, gapBonus: 1 },
+    { gapBonus: 1 },
+    { splitShift: 1, gapBonus: 1 },
+    { assignQuad: 0 },
+    { seed: 1 },
+    { widthBonus: 3, gapBonus: 1 },
+    { seed: 2 },
+    { assignQuad: 0, seed: 1 },
+    { densePitchBonus: 1, seed: 4 }
+  ];
   const candidates = [
     { ...base, flex: primaryFlex },
-    { ...base, flex: primaryFlex, splitShift: -1, gapBonus: 1 },
-    { ...base, flex: primaryFlex, widthBonus: -2, gapBonus: 1 },
-    { ...base, flex: primaryFlex, gapBonus: 1 },
-    { ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1 },
+    ...perturbations.slice(0, 4).map((p) => ({ ...base, flex: primaryFlex, ...p })),
     { ...base, flex: !primaryFlex },
-    { ...base, flex: primaryFlex, assignQuad: 0 },
-    { ...base, flex: primaryFlex, seed: 1 },
-    { ...base, flex: primaryFlex, widthBonus: 3, gapBonus: 1 },
-    { ...base, flex: primaryFlex, seed: 2 },
-    { ...base, flex: primaryFlex, assignQuad: 0, seed: 1 },
-    { ...base, flex: primaryFlex, densePitchBonus: 1, seed: 4 }
+    ...perturbations.slice(4).map((p) => ({ ...base, flex: primaryFlex, ...p })),
+    // 第2段: 副配線方式 × 摂動
+    { ...base, flex: !primaryFlex, topGap: 1, seed: 1 },
+    { ...base, flex: !primaryFlex, topGap: 1, assignQuad: 0 },
+    ...perturbations.map((p) => ({ ...base, flex: !primaryFlex, ...p })),
+    // 第3段: 軸を跨いだ摂動の組合せ
+    { ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 },
+    { ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1 },
+    { ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 }
   ];
   let best = null;
   let bestScore = Infinity;

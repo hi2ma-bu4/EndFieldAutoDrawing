@@ -270,6 +270,8 @@ interface BusVariant {
 	seed: number;
 	assignQuad: number;
 	splitShift: number;
+	/** 上辺ハブと最上段帯の間のチャネルを広げる行数 */
+	topGap: number;
 }
 
 class BusBuilder {
@@ -310,7 +312,7 @@ class BusBuilder {
 	private gGen = new Int32Array(0);
 	private parentNode = new Int32Array(0);
 
-	constructor(private plan: ProductionPlan, private patternId: HubPatternId = "wuling-city-free", private variant: BusVariant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0 }) {
+	constructor(private plan: ProductionPlan, private patternId: HubPatternId = "wuling-city-free", private variant: BusVariant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0 }) {
 		this.roles = deriveBusRoles(plan)!;
 		for (const rp of plan.recipes) {
 			const m = getMachine(rp.recipe.machineId);
@@ -1713,8 +1715,10 @@ class BusBuilder {
 			1 + machineOf(r.denseA).w + Math.max(0, n(r.denseA) - 1) * (machineOf(r.denseA).w + 3),
 		) + this.variant.widthBonus;
 		// 帯のy座標は機械高+配線チャネルで積む。固定ハブの大規模では
-		// 上辺ハブの内側深さが浅い分だけ上へ詰める。
-		const yPowderA = this.fixedHub && large ? 4 : 6;
+		// 上辺ハブの内側深さが浅い分だけ上へ詰める。topGap は上辺
+		// ハブの搬出口列と最上段帯の間の横引きチャネル (通常1行) を
+		// 広げる候補用で、帯全体をその分だけ下へずらす。
+		const yPowderA = (this.fixedHub && large ? 4 : 6) + this.variant.topGap;
 		const yDenseA = yPowderA + machineOf(r.powderA).h + 1 + (this.fixedHub && large ? 1 : 2) + this.variant.gapBonus;
 		const ySeedU = yDenseA + machineOf(r.denseA).h + 1;
 		const yPlantU = ySeedU + machineOf(r.seed).h + 1;
@@ -2090,26 +2094,51 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	const fixed = hubPattern(patternId).placement === "fixed-perimeter";
 	const large = plan.totalMachines > 40;
 	const primaryFlex = fixed && large;
-	const base = { widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0 };
+	const base = { widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0 };
 	// 候補の順序は外周面積が増えないものを先にする。台数が基本単位の
 	// 倍数でない規模では帯ピッチのずれで配線が最後の数本で詰まるため、
 	// チャネルを1行広げる (gapBonus) 候補と、植物ループの上下分割・
 	// 内容幅をずらしてピッチの位相を変える候補を、面積が増える候補
 	// (splitShift+1 / widthBonus+3) より先に試す。配置重複になる
 	// 候補は配線前に即座に落ちるため、試すコストは小さい。
+	//
+	// 摂動は軸ごとに分けて定義し、段階的に広げる:
+	//  第1段: 主配線方式 (primaryFlex) × 各摂動 (+ 副方式の素の候補)
+	//  第2段: 副配線方式 × 各摂動。第1段では副方式の素しか試して
+	//         おらず、摂動との組合せが抜けていた (自由配置の大規模
+	//         では主=固定スロット・副=自由割当てで、自由割当て側の
+	//         摂動でしか完成しない規模があった)。topGap (上辺
+	//         チャネル拡張) は面積増が小さいため第2段の先頭に置く。
+	//  第3段: 異なる軸の摂動の組合せ (分割+チャネル × 割当て+順序)。
+	// 第2・3段は第1段で完成する規模では一切試されないため、既存の
+	// 完成配置・面積は変わらない。到達するのは従来ゴール起点
+	// ビルダーへ落ちていた規模だけで、候補追加の時間はその経路より
+	// 短い。
+	const perturbations: Partial<BusVariant>[] = [
+		{ splitShift: -1, gapBonus: 1 },
+		{ widthBonus: -2, gapBonus: 1 },
+		{ gapBonus: 1 },
+		{ splitShift: 1, gapBonus: 1 },
+		{ assignQuad: 0 },
+		{ seed: 1 },
+		{ widthBonus: 3, gapBonus: 1 },
+		{ seed: 2 },
+		{ assignQuad: 0, seed: 1 },
+		{ densePitchBonus: 1, seed: 4 },
+	];
 	const candidates: BusVariant[] = [
 		{ ...base, flex: primaryFlex },
-		{ ...base, flex: primaryFlex, splitShift: -1, gapBonus: 1 },
-		{ ...base, flex: primaryFlex, widthBonus: -2, gapBonus: 1 },
-		{ ...base, flex: primaryFlex, gapBonus: 1 },
-		{ ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1 },
+		...perturbations.slice(0, 4).map((p) => ({ ...base, flex: primaryFlex, ...p })),
 		{ ...base, flex: !primaryFlex },
-		{ ...base, flex: primaryFlex, assignQuad: 0 },
-		{ ...base, flex: primaryFlex, seed: 1 },
-		{ ...base, flex: primaryFlex, widthBonus: 3, gapBonus: 1 },
-		{ ...base, flex: primaryFlex, seed: 2 },
-		{ ...base, flex: primaryFlex, assignQuad: 0, seed: 1 },
-		{ ...base, flex: primaryFlex, densePitchBonus: 1, seed: 4 },
+		...perturbations.slice(4).map((p) => ({ ...base, flex: primaryFlex, ...p })),
+		// 第2段: 副配線方式 × 摂動
+		{ ...base, flex: !primaryFlex, topGap: 1, seed: 1 },
+		{ ...base, flex: !primaryFlex, topGap: 1, assignQuad: 0 },
+		...perturbations.map((p) => ({ ...base, flex: !primaryFlex, ...p })),
+		// 第3段: 軸を跨いだ摂動の組合せ
+		{ ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 },
+		{ ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1 },
+		{ ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 },
 	];
 	let best: LayoutResult | null = null;
 	let bestScore = Infinity;
