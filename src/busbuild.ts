@@ -54,6 +54,14 @@ const DELTA: Record<Direction, { dx: number; dy: number }> = {
 };
 const OPP: Record<Direction, Direction> = { top: "bottom", bottom: "top", left: "right", right: "left" };
 const DIRS: Direction[] = ["top", "bottom", "left", "right"];
+/**
+ * 配線探索の内側では方向を数値 (DIRSの添字) で扱う。文字列キーの引きや
+ * DIRS.indexOf がA*の内側ループの支配的コストになっていたため。
+ * 逆方向は添字の最下位ビット反転 (top<->bottom, left<->right)。
+ */
+const DIR_INDEX: Record<Direction, number> = { top: 0, bottom: 1, left: 2, right: 3 };
+const DIR_DX = [0, 0, -1, 1];
+const DIR_DY = [-1, 1, 0, 0];
 const key = (x: number, y: number): number => (x + 512) * 2048 + (y + 512);
 
 /** 最小コスト二部割当て (Hungarian法)。cost[i][j]、戻り値は行iへの列割当て */
@@ -144,13 +152,14 @@ interface Lane {
 	to: PortPoint;
 	/** 配線済みセル列 */
 	cells?: { x: number; y: number }[];
-	/** 配線済み軸列 (cellsと同順) */
-	pathAxes?: { from: Direction; to: Direction }[];
+	/** 配線済み軸列 (cellsと同順)。方向はDIRSの添字 */
+	pathAxes?: { from: number; to: number }[];
 }
 
 interface BeltAxis {
-	from: Direction;
-	to: Direction;
+	/** 方向はDIRSの添字 */
+	from: number;
+	to: number;
 	item: ItemId;
 	flow: number;
 	lane: Lane;
@@ -311,6 +320,17 @@ class BusBuilder {
 	private gScore = new Float64Array(0);
 	private gGen = new Int32Array(0);
 	private parentNode = new Int32Array(0);
+	/** A*のヒープ (レーンごとに確保し直さず再利用する) */
+	private heapN = new Int32Array(8192);
+	private heapF = new Float64Array(8192);
+	/** グリッド座標の事前計算 (A*の内側で剰余・除算をしないため) */
+	private cellGX = new Int16Array(0);
+	private cellGY = new Int16Array(0);
+	/** 軸集合の集約用スクラッチ (cellCostの内側で確保しないため) */
+	private pairFrom = new Int8Array(64);
+	private pairTo = new Int8Array(64);
+	private pairItem: (ItemId | null)[] = new Array<ItemId | null>(64).fill(null);
+	private pairFlow = new Float64Array(64);
 
 	constructor(private plan: ProductionPlan, private patternId: HubPatternId = "wuling-city-free", private variant: BusVariant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0 }) {
 		this.roles = deriveBusRoles(plan)!;
@@ -1043,6 +1063,15 @@ class BusBuilder {
 			}
 		}
 		this.historyArr = new Float32Array(n);
+		this.cellGX = new Int16Array(n);
+		this.cellGY = new Int16Array(n);
+		for (let gy = 0; gy < this.gridH; gy++) {
+			for (let gx = 0; gx < this.gridW; gx++) {
+				const idx = gy * this.gridW + gx;
+				this.cellGX[idx] = gx;
+				this.cellGY[idx] = gy;
+			}
+		}
 		this.cellAxes = new Array<BeltAxis[] | null>(n).fill(null);
 		this.gScore = new Float64Array(n * 16);
 		this.gGen = new Int32Array(n * 16);
@@ -1066,8 +1095,8 @@ class BusBuilder {
 	}
 
 	/** 軸集合を (from,to) ごとに集約する。同一軸でアイテムが混ざれば null */
-	private collapseAxes(axes: BeltAxis[]): { from: Direction; to: Direction; item: ItemId; flow: number }[] | null {
-		const pairs: { from: Direction; to: Direction; item: ItemId; flow: number }[] = [];
+	private collapseAxes(axes: BeltAxis[]): { from: number; to: number; item: ItemId; flow: number }[] | null {
+		const pairs: { from: number; to: number; item: ItemId; flow: number }[] = [];
 		for (const ax of axes) {
 			const found = pairs.find((p) => p.from === ax.from && p.to === ax.to);
 			if (found) {
@@ -1081,17 +1110,88 @@ class BusBuilder {
 	}
 
 	/**
-	 * 集約済み軸集合が1施設 (ベルト/ブリッジ/分流器/合流器) で表せるか。
-	 * ブリッジは直交する直進2軸 (各0.5まで)。分流・合流は同一アイテムで
-	 * 合計0.5まで、入力1方向または出力1方向。
+	 * 軸集合 (axes に追加軸を1本足したもの) が1施設 (ベルト/ブリッジ/
+	 * 分流器/合流器) で表せるか。ブリッジは直交する直進2軸 (各0.5まで)。
+	 * 分流・合流は同一アイテムで合計0.5まで、入力1方向または出力1方向。
+	 *
+	 * A*の内側でセルごとに呼ばれるため、集約はスクラッチ配列上で行い
+	 * 確保をしない。集約の順序 (初出順・流量の加算順) は collapseAxes +
+	 * pairsFeasible と同一で、判定結果は変わらない。軸数がスクラッチを
+	 * 超える場合は従来経路へ落とす。
 	 */
-	private pairsFeasible(pairs: { from: Direction; to: Direction; item: ItemId; flow: number }[]): boolean {
+	private axesFeasibleWith(
+		axes: BeltAxis[], extraFrom: number, extraTo: number,
+		extraItem: ItemId | null, extraFlow: number,
+	): boolean {
+		const total = axes.length + (extraItem === null ? 0 : 1);
+		if (total > this.pairFrom.length) {
+			const trial = extraItem === null
+				? axes
+				: [...axes, { from: extraFrom, to: extraTo, item: extraItem, flow: extraFlow, lane: null as unknown as Lane }];
+			const pairs = this.collapseAxes(trial);
+			return pairs !== null && this.pairsFeasible(pairs);
+		}
+		let pairCount = 0;
+		for (let i = 0; i < total; i++) {
+			const ax = i < axes.length ? axes[i]! : null;
+			const from = ax ? ax.from : extraFrom;
+			const to = ax ? ax.to : extraTo;
+			const item = ax ? ax.item : extraItem!;
+			const flow = ax ? ax.flow : extraFlow;
+			let found = -1;
+			for (let j = 0; j < pairCount; j++) {
+				if (this.pairFrom[j] === from && this.pairTo[j] === to) { found = j; break; }
+			}
+			if (found >= 0) {
+				if (this.pairItem[found] !== item) return false;
+				this.pairFlow[found] = this.pairFlow[found]! + flow;
+			} else {
+				this.pairFrom[pairCount] = from;
+				this.pairTo[pairCount] = to;
+				this.pairItem[pairCount] = item;
+				this.pairFlow[pairCount] = flow;
+				pairCount++;
+			}
+		}
+		for (let j = 0; j < pairCount; j++) {
+			if (this.pairFlow[j]! > BELT_RATE + 1e-9) return false;
+		}
+		if (pairCount <= 1) return true;
+		if (
+			pairCount === 2 &&
+			(this.pairFrom[0]! ^ 1) === this.pairTo[0] &&
+			(this.pairFrom[1]! ^ 1) === this.pairTo[1] &&
+			(this.pairTo[0]! < 2) !== (this.pairTo[1]! < 2)
+		) {
+			return true;
+		}
+		let flowSum = 0;
+		let sameFrom = true;
+		let sameTo = true;
+		let toHasFirstFrom = false;
+		let fromHasFirstTo = false;
+		for (let j = 0; j < pairCount; j++) {
+			if (this.pairItem[j] !== this.pairItem[0]) return false;
+			flowSum += this.pairFlow[j]!;
+			if (this.pairFrom[j] !== this.pairFrom[0]) sameFrom = false;
+			if (this.pairTo[j] !== this.pairTo[0]) sameTo = false;
+			if (this.pairTo[j] === this.pairFrom[0]) toHasFirstFrom = true;
+			if (this.pairFrom[j] === this.pairTo[0]) fromHasFirstTo = true;
+		}
+		if (flowSum > BELT_RATE + 1e-9) return false;
+		if (sameFrom && !toHasFirstFrom) return true;
+		if (sameTo && !fromHasFirstTo) return true;
+		return false;
+	}
+
+	/** 集約済み軸集合が1施設で表せるか (スクラッチ超過時の従来経路) */
+	private pairsFeasible(pairs: { from: number; to: number; item: ItemId; flow: number }[]): boolean {
 		if (pairs.some((p) => p.flow > BELT_RATE + 1e-9)) return false;
 		if (pairs.length <= 1) return true;
 		if (
 			pairs.length === 2 &&
-			pairs.every((p) => OPP[p.from] === p.to) &&
-			(pairs[0]!.to === "top" || pairs[0]!.to === "bottom") !== (pairs[1]!.to === "top" || pairs[1]!.to === "bottom")
+			pairs.every((p) => (p.from ^ 1) === p.to) &&
+			(pairs[0]!.to < 2) !== (pairs[1]!.to < 2)
 		) {
 			return true;
 		}
@@ -1105,29 +1205,27 @@ class BusBuilder {
 	}
 
 	private axesFeasible(axes: BeltAxis[]): boolean {
-		const pairs = this.collapseAxes(axes);
-		return pairs !== null && this.pairsFeasible(pairs);
+		return this.axesFeasibleWith(axes, 0, 0, null, 0);
 	}
 
 	/**
 	 * セルへ軸を追加するコスト。共有可能なら安く、競合するなら
 	 * 現在の競合ペナルティと履歴コストに応じた高コストを返す
 	 * (交渉型輻輳制御: 競合を禁止せず価格付けし、反復で解消する)。
+	 * 方向はDIRSの添字。
 	 */
 	private cellCost(
-		idx: number, from: Direction, to: Direction, item: ItemId, flow: number,
-		hard = false,
+		idx: number, from: number, to: number, item: ItemId, flow: number,
+		hard = false, mergesKnown?: boolean,
 	): number | null {
 		if (this.solidGrid[idx]) return null;
 		// 履歴コストは上限を付けて、良いチャネルセルが永久に毒されないようにする
 		const history = Math.min(this.historyArr[idx]!, 4);
-		const base = to === "left" || to === "right" ? this.baseCostH[idx]! : this.baseCostV[idx]!;
+		const base = to >= 2 ? this.baseCostH[idx]! : this.baseCostV[idx]!;
 		const axes = this.cellAxes[idx];
 		if (!axes || axes.length === 0) return base + history * 0.5;
-		const trial: BeltAxis[] = [...axes, { from, to, item, flow, lane: null as unknown as Lane }];
-		const pairs = this.collapseAxes(trial);
-		if (pairs !== null && this.pairsFeasible(pairs)) {
-			const merges = axes.some((ax) => ax.from === from && ax.to === to);
+		if (this.axesFeasibleWith(axes, from, to, item, flow)) {
+			const merges = mergesKnown ?? axes.some((ax) => ax.from === from && ax.to === to);
 			return (merges ? 0.01 : this.shareCost) + this.outsideCost[idx]! * 0.3 + history * 0.25;
 		}
 		if (hard) return null;
@@ -1135,116 +1233,178 @@ class BusBuilder {
 		return (base + history) * this.presentPenalty;
 	}
 
-	/** A*で1レーンを引く。hard=falseなら競合セルも高コストで通過できる */
+	/**
+	 * A*で1レーンを引く。hard=falseなら競合セルも高コストで通過できる。
+	 * 方向はDIRSの添字で扱い、ヒープは型付き配列を再利用する。近傍の
+	 * 生成順・コスト・ヒープの比較は従来と同一で、経路の選択は変わらない。
+	 */
 	private routeLane(lane: Lane, hard = false): boolean {
+		const gridMinX = this.gridMinX;
+		const gridMinY = this.gridMinY;
+		const gridW = this.gridW;
+		const gridH = this.gridH;
 		const startX = lane.from.x + DELTA[lane.from.dir].dx;
 		const startY = lane.from.y + DELTA[lane.from.dir].dy;
 		const goalX = lane.to.x + DELTA[lane.to.dir].dx;
 		const goalY = lane.to.y + DELTA[lane.to.dir].dy;
-		const inGrid = (x: number, y: number) =>
-			x >= this.gridMinX && y >= this.gridMinY &&
-			x < this.gridMinX + this.gridW && y < this.gridMinY + this.gridH;
-		if (!inGrid(startX, startY) || !inGrid(goalX, goalY)) return false;
-		const startIdx = this.cellIndex(startX, startY);
-		const goalIdx = this.cellIndex(goalX, goalY);
-		if (this.solidGrid[startIdx] || this.solidGrid[goalIdx]) return false;
-		const startFrom = OPP[lane.from.dir];
-		const goalTo = OPP[lane.to.dir];
+		if (
+			startX < gridMinX || startY < gridMinY || startX >= gridMinX + gridW || startY >= gridMinY + gridH ||
+			goalX < gridMinX || goalY < gridMinY || goalX >= gridMinX + gridW || goalY >= gridMinY + gridH
+		) return false;
+		const startIdx = (startY - gridMinY) * gridW + (startX - gridMinX);
+		const goalIdx = (goalY - gridMinY) * gridW + (goalX - gridMinX);
+		const goalGX = goalX - gridMinX;
+		const goalGY = goalY - gridMinY;
+		const solidGrid = this.solidGrid;
+		if (solidGrid[startIdx] || solidGrid[goalIdx]) return false;
+		const startFrom = DIR_INDEX[lane.from.dir] ^ 1;
+		const goalTo = DIR_INDEX[lane.to.dir] ^ 1;
 		const gen = ++this.aStarGen;
-		const heur = (x: number, y: number) => (Math.abs(x - goalX) + Math.abs(y - goalY)) * 0.8;
-		const heapN: number[] = [];
-		const heapF: number[] = [];
+		const gScore = this.gScore;
+		const gGen = this.gGen;
+		const parentNode = this.parentNode;
+		const cellAxes = this.cellAxes;
+		const historyArr = this.historyArr;
+		const baseCostH = this.baseCostH;
+		const baseCostV = this.baseCostV;
+		const cellGX = this.cellGX;
+		const cellGY = this.cellGY;
+		const turnCost = this.turnCost;
+		let heapN = this.heapN;
+		let heapF = this.heapF;
+		let heapLen = 0;
 		const heapPush = (node: number, f: number) => {
-			heapN.push(node);
-			heapF.push(f);
-			let i = heapN.length - 1;
+			if (heapLen === heapN.length) {
+				const grownN = new Int32Array(heapN.length * 2);
+				grownN.set(heapN);
+				heapN = grownN;
+				this.heapN = grownN;
+				const grownF = new Float64Array(heapF.length * 2);
+				grownF.set(heapF);
+				heapF = grownF;
+				this.heapF = grownF;
+			}
+			let i = heapLen++;
+			heapN[i] = node;
+			heapF[i] = f;
 			while (i > 0) {
 				const parent = (i - 1) >> 1;
 				if (heapF[parent]! <= heapF[i]!) break;
-				[heapN[parent], heapN[i]] = [heapN[i]!, heapN[parent]!];
-				[heapF[parent], heapF[i]] = [heapF[i]!, heapF[parent]!];
+				const tmpN = heapN[parent]!;
+				heapN[parent] = heapN[i]!;
+				heapN[i] = tmpN;
+				const tmpF = heapF[parent]!;
+				heapF[parent] = heapF[i]!;
+				heapF[i] = tmpF;
 				i = parent;
 			}
 		};
-		const heapPop = (): number => {
-			const top = heapN[0]!;
-			const lastN = heapN.pop()!;
-			const lastF = heapF.pop()!;
-			if (heapN.length > 0) {
-				heapN[0] = lastN;
-				heapF[0] = lastF;
+		const startHeur = (Math.abs(startX - goalX) + Math.abs(startY - goalY)) * 0.8;
+		for (let to = 0; to < 4; to++) {
+			if (to === startFrom) continue;
+			if (startIdx === goalIdx && to !== goalTo) continue;
+			const c = this.cellCost(startIdx, startFrom, to, lane.item, lane.flow, hard);
+			if (c === null) continue;
+			const node = startIdx * 16 + startFrom * 4 + to;
+			gGen[node] = gen;
+			gScore[node] = c;
+			parentNode[node] = -1;
+			heapPush(node, c + startHeur);
+		}
+		const deltaIdx = [-gridW, gridW, -1, 1];
+		let found = -1;
+		let guard = 0;
+		while (heapLen > 0 && guard++ < 120000) {
+			// heapPop (インライン展開)
+			const node = heapN[0]!;
+			heapLen--;
+			if (heapLen > 0) {
+				heapN[0] = heapN[heapLen]!;
+				heapF[0] = heapF[heapLen]!;
 				let i = 0;
 				for (;;) {
 					const l = i * 2 + 1;
 					const r = l + 1;
 					let m = i;
-					if (l < heapN.length && heapF[l]! < heapF[m]!) m = l;
-					if (r < heapN.length && heapF[r]! < heapF[m]!) m = r;
+					if (l < heapLen && heapF[l]! < heapF[m]!) m = l;
+					if (r < heapLen && heapF[r]! < heapF[m]!) m = r;
 					if (m === i) break;
-					[heapN[m], heapN[i]] = [heapN[i]!, heapN[m]!];
-					[heapF[m], heapF[i]] = [heapF[i]!, heapF[m]!];
+					const tmpN = heapN[m]!;
+					heapN[m] = heapN[i]!;
+					heapN[i] = tmpN;
+					const tmpF = heapF[m]!;
+					heapF[m] = heapF[i]!;
+					heapF[i] = tmpF;
 					i = m;
 				}
 			}
-			return top;
-		};
-		const encode = (idx: number, from: Direction, to: Direction) =>
-			idx * 16 + DIRS.indexOf(from) * 4 + DIRS.indexOf(to);
-		for (const to of DIRS) {
-			if (to === startFrom) continue;
-			if (startIdx === goalIdx && to !== goalTo) continue;
-			const c = this.cellCost(startIdx, startFrom, to, lane.item, lane.flow, hard);
-			if (c === null) continue;
-			const node = encode(startIdx, startFrom, to);
-			this.gGen[node] = gen;
-			this.gScore[node] = c;
-			this.parentNode[node] = -1;
-			heapPush(node, c + heur(startX, startY));
-		}
-		let found = -1;
-		let guard = 0;
-		while (heapN.length > 0 && guard++ < 120000) {
-			const node = heapPop();
-			const idx = (node / 16) | 0;
-			const from = DIRS[((node % 16) / 4) | 0]!;
-			const to = DIRS[node % 4]!;
-			void from;
+			const idx = node >> 4;
+			const to = node & 3;
 			if (idx === goalIdx && to === goalTo) {
 				found = node;
 				break;
 			}
-			const x = this.gridMinX + (idx % this.gridW);
-			const y = this.gridMinY + ((idx / this.gridW) | 0);
-			const nx = x + DELTA[to].dx;
-			const ny = y + DELTA[to].dy;
-			if (!inGrid(nx, ny)) continue;
-			const nIdx = this.cellIndex(nx, ny);
-			const nFrom = OPP[to];
-			for (const nTo of DIRS) {
-				if (nTo === nFrom) continue;
-				if (nIdx === goalIdx && nTo !== goalTo) continue;
-				const c = this.cellCost(nIdx, nFrom, nTo, lane.item, lane.flow, hard);
-				if (c === null) continue;
-				const g = this.gScore[node]! + c + (nTo !== to ? this.turnCost : 0);
-				const nNode = encode(nIdx, nFrom, nTo);
-				if (this.gGen[nNode] === gen && this.gScore[nNode]! <= g) continue;
-				this.gGen[nNode] = gen;
-				this.gScore[nNode] = g;
-				this.parentNode[nNode] = node;
-				heapPush(nNode, g + heur(nx, ny));
+			const ngx = cellGX[idx]! + DIR_DX[to]!;
+			const ngy = cellGY[idx]! + DIR_DY[to]!;
+			if (ngx < 0 || ngy < 0 || ngx >= gridW || ngy >= gridH) continue;
+			const nIdx = idx + deltaIdx[to]!;
+			if (solidGrid[nIdx]) continue;
+			const nFrom = to ^ 1;
+			const gNode = gScore[node]!;
+			const heur = (Math.abs(ngx - goalGX) + Math.abs(ngy - goalGY)) * 0.8;
+			const axes = cellAxes[nIdx];
+			if (!axes || axes.length === 0) {
+				// 空セルのコストは進行方向の水平/垂直だけで決まる
+				const history = Math.min(historyArr[nIdx]!, 4);
+				const costH = baseCostH[nIdx]! + history * 0.5;
+				const costV = baseCostV[nIdx]! + history * 0.5;
+				for (let nTo = 0; nTo < 4; nTo++) {
+					if (nTo === nFrom) continue;
+					if (nIdx === goalIdx && nTo !== goalTo) continue;
+					const g = gNode + (nTo >= 2 ? costH : costV) + (nTo !== to ? turnCost : 0);
+					const nNode = nIdx * 16 + nFrom * 4 + nTo;
+					if (gGen[nNode] === gen && gScore[nNode]! <= g) continue;
+					gGen[nNode] = gen;
+					gScore[nNode] = g;
+					parentNode[nNode] = node;
+					heapPush(nNode, g + heur);
+				}
+			} else {
+				let axisMask = 0;
+				for (const ax of axes) axisMask |= 1 << (ax.from * 4 + ax.to);
+				for (let nTo = 0; nTo < 4; nTo++) {
+					if (nTo === nFrom) continue;
+					if (nIdx === goalIdx && nTo !== goalTo) continue;
+					const turn = nTo !== to ? turnCost : 0;
+					const nNode = nIdx * 16 + nFrom * 4 + nTo;
+					const merges = (axisMask & (1 << (nFrom * 4 + nTo))) !== 0;
+					// セルコストの下限: 合流できる軸があれば0.01、なければ
+					// 共有0.4以上・競合0.7以上。既知のgが下限で計算したg
+					// 以下なら更新されないことが確定するため省略する
+					// (判定結果は従来と同一)。
+					if (gGen[nNode] === gen && gScore[nNode]! <= gNode + (merges ? 0.01 : 0.4) + turn) continue;
+					const c = this.cellCost(nIdx, nFrom, nTo, lane.item, lane.flow, hard, merges);
+					if (c === null) continue;
+					const g = gNode + c + turn;
+					if (gGen[nNode] === gen && gScore[nNode]! <= g) continue;
+					gGen[nNode] = gen;
+					gScore[nNode] = g;
+					parentNode[nNode] = node;
+					heapPush(nNode, g + heur);
+				}
 			}
 		}
 		if (found < 0) return false;
 		const path: number[] = [];
-		for (let node = found; node >= 0; node = this.parentNode[node]!) path.push(node);
+		for (let node = found; node >= 0; node = parentNode[node]!) path.push(node);
 		path.reverse();
 		lane.cells = path.map((node) => {
-			const idx = (node / 16) | 0;
-			return { x: this.gridMinX + (idx % this.gridW), y: this.gridMinY + ((idx / this.gridW) | 0) };
+			const idx = node >> 4;
+			return { x: gridMinX + cellGX[idx]!, y: gridMinY + cellGY[idx]! };
 		});
 		lane.pathAxes = path.map((node) => ({
-			from: DIRS[((node % 16) / 4) | 0]!,
-			to: DIRS[node % 4]!,
+			from: (node >> 2) & 3,
+			to: node & 3,
 		}));
 		this.addLaneAxes(lane);
 		return true;
@@ -1323,7 +1483,7 @@ class BusBuilder {
 			if (l.item === r.denseA || l.item === r.denseB || l.item === r.steel || l.item === r.part) return 30;
 			return 40;
 		};
-		type Path = { cells: { x: number; y: number }[]; pathAxes: { from: Direction; to: Direction }[] };
+		type Path = { cells: { x: number; y: number }[]; pathAxes: { from: number; to: number }[] };
 		interface Snapshot { score: number; failed: Lane[]; paths: Map<Lane, Path> }
 		const snapshot = (failed: Lane[]): Snapshot => {
 			let beltCells = 0;
@@ -1525,7 +1685,8 @@ class BusBuilder {
 		// 前回の計算でsolidへ足した送電柱セルを外してから置き直す
 		for (const k of this.pylonCells) this.solid.delete(k);
 		this.pylonCells.clear();
-		const uncovered = new Set(targets);
+		const uncoveredFlag = new Array<boolean>(targets.length).fill(true);
+		let uncoveredCount = targets.length;
 		const pylons: { facility: typeof ELECTRIC_PYLON; x: number; y: number }[] = [];
 		for (const rp of this.reservedPylons) {
 			pylons.push({ facility: ELECTRIC_PYLON, x: rp.x, y: rp.y });
@@ -1536,7 +1697,12 @@ class BusBuilder {
 					this.pylonCells.add(k);
 				}
 			}
-			for (const t of targets) if (covers(rp.x, rp.y, t)) uncovered.delete(t);
+			for (let i = 0; i < targets.length; i++) {
+				if (uncoveredFlag[i] && covers(rp.x, rp.y, targets[i]!)) {
+					uncoveredFlag[i] = false;
+					uncoveredCount--;
+				}
+			}
 		}
 		const { minX, minY, maxX, maxY } = this.solidBBox;
 		const cellFree = (x: number, y: number): boolean => {
@@ -1545,32 +1711,53 @@ class BusBuilder {
 			const axes = this.cellAxes[this.cellIndex(x, y)];
 			return !axes || axes.length === 0;
 		};
-		while (uncovered.size > 0) {
-			let bestPos: { x: number; y: number; covered: typeof targets; score: number } | null = null;
-			// 固体外接の外に置くと外周が膨らむため強く罰する。
-			// 覆える機械が1台増える程度では外に出ない方がよい。
-			for (let y = minY - 2; y <= maxY + 1; y++) {
-				for (let x = minX - 2; x <= maxX + 1; x++) {
-					// 固定ハブでは設置範囲の外に送電柱を置けない
-					if (this.fixedHub && (x < 0 || y < 0 || x + 1 > maxX || y + 1 > maxY)) continue;
-					let free = true;
-					let outsideCells = 0;
-					let distSum = 0;
-					for (let dy = 0; dy < 2 && free; dy++) {
-						for (let dx = 0; dx < 2 && free; dx++) {
-							if (!cellFree(x + dx, y + dy)) free = false;
-							if (x + dx < minX || x + dx > maxX || y + dy < minY || y + dy > maxY) outsideCells++;
-							if (x + dx >= this.gridMinX && y + dy >= this.gridMinY &&
-								x + dx < this.gridMinX + this.gridW && y + dy < this.gridMinY + this.gridH) {
-								distSum += Math.max(0, this.distGrid[this.cellIndex(x + dx, y + dy)]!);
-							}
+		// 置ける位置は、置いた送電柱と重なる分を除けば変わらないため、
+		// 候補位置・外周ペナルティ・覆える対象を先に列挙しておく。
+		// 従来は送電柱1本ごとに全面を走査し直していた。走査順 (y昇順・
+		// x昇順) とスコア・同点時の先勝ちは従来と同一で、選ばれる
+		// 位置は変わらない。
+		interface Spot { x: number; y: number; outsideCells: number; distSum: number; covered: number[]; valid: boolean }
+		const spots: Spot[] = [];
+		for (let y = minY - 2; y <= maxY + 1; y++) {
+			for (let x = minX - 2; x <= maxX + 1; x++) {
+				// 固定ハブでは設置範囲の外に送電柱を置けない
+				if (this.fixedHub && (x < 0 || y < 0 || x + 1 > maxX || y + 1 > maxY)) continue;
+				let free = true;
+				let outsideCells = 0;
+				let distSum = 0;
+				for (let dy = 0; dy < 2; dy++) {
+					for (let dx = 0; dx < 2; dx++) {
+						if (!cellFree(x + dx, y + dy)) free = false;
+						if (x + dx < minX || x + dx > maxX || y + dy < minY || y + dy > maxY) outsideCells++;
+						if (x + dx >= this.gridMinX && y + dy >= this.gridMinY &&
+							x + dx < this.gridMinX + this.gridW && y + dy < this.gridMinY + this.gridH) {
+							distSum += Math.max(0, this.distGrid[this.cellIndex(x + dx, y + dy)]!);
 						}
 					}
-					if (!free) continue;
-					const covered = [...uncovered].filter((t) => covers(x, y, t));
-					if (covered.length === 0) continue;
-					const score = covered.length * 100 - outsideCells * 80 - distSum * 2;
-					if (!bestPos || score > bestPos.score) bestPos = { x, y, covered, score };
+				}
+				if (!free) continue;
+				const covered: number[] = [];
+				for (let i = 0; i < targets.length; i++) {
+					if (covers(x, y, targets[i]!)) covered.push(i);
+				}
+				if (covered.length === 0) continue;
+				spots.push({ x, y, outsideCells, distSum, covered, valid: true });
+			}
+		}
+		while (uncoveredCount > 0) {
+			let bestPos: Spot | null = null;
+			let bestScore = 0;
+			// 固体外接の外に置くと外周が膨らむため強く罰する。
+			// 覆える機械が1台増える程度では外に出ない方がよい。
+			for (const spot of spots) {
+				if (!spot.valid) continue;
+				let coveredCount = 0;
+				for (const i of spot.covered) if (uncoveredFlag[i]) coveredCount++;
+				if (coveredCount === 0) continue;
+				const score = coveredCount * 100 - spot.outsideCells * 80 - spot.distSum * 2;
+				if (!bestPos || score > bestScore) {
+					bestPos = spot;
+					bestScore = score;
 				}
 			}
 			if (!bestPos) break;
@@ -1582,9 +1769,20 @@ class BusBuilder {
 					this.pylonCells.add(k);
 				}
 			}
-			for (const t of bestPos.covered) uncovered.delete(t);
+			for (const i of bestPos.covered) {
+				if (uncoveredFlag[i]) {
+					uncoveredFlag[i] = false;
+					uncoveredCount--;
+				}
+			}
+			// 置いた送電柱と重なる候補は置けなくなる
+			for (const spot of spots) {
+				if (spot.valid && Math.abs(spot.x - bestPos.x) <= 1 && Math.abs(spot.y - bestPos.y) <= 1) {
+					spot.valid = false;
+				}
+			}
 		}
-		return { pylons, uncovered: [...uncovered] };
+		return { pylons, uncovered: targets.filter((_, i) => uncoveredFlag[i]) };
 	}
 
 	/**
@@ -1644,7 +1842,7 @@ class BusBuilder {
 			a.outside - b.outside ||
 			b.covered - a.covered ||
 			a.y - b.y || a.x - b.x);
-		type Path = { cells: { x: number; y: number }[]; pathAxes: { from: Direction; to: Direction }[] };
+		type Path = { cells: { x: number; y: number }[]; pathAxes: { from: number; to: number }[] };
 		for (const spot of spots.slice(0, 12)) {
 			const saved = new Map<Lane, Path>();
 			for (const lane of spot.lanes) {
@@ -2034,16 +2232,16 @@ class BusBuilder {
 		// ブリッジ: 直交する直進2軸
 		if (
 			axes.length === 2 &&
-			axes.every((ax) => OPP[ax.from] === ax.to) &&
-			axes.some((ax) => ax.to === "top" || ax.to === "bottom") &&
-			axes.some((ax) => ax.to === "left" || ax.to === "right")
+			axes.every((ax) => (ax.from ^ 1) === ax.to) &&
+			axes.some((ax) => ax.to < 2) &&
+			axes.some((ax) => ax.to >= 2)
 		) {
-			const v = axes.find((ax) => ax.to === "top" || ax.to === "bottom")!;
-			const h = axes.find((ax) => ax.to === "left" || ax.to === "right")!;
+			const v = axes.find((ax) => ax.to < 2)!;
+			const h = axes.find((ax) => ax.to >= 2)!;
 			const rotation: Rotation =
-				v.to === "top" && h.to === "right" ? 0 :
-				v.to === "bottom" && h.to === "right" ? 90 :
-				v.to === "bottom" && h.to === "left" ? 180 : 270;
+				v.to === 0 && h.to === 3 ? 0 :
+				v.to === 1 && h.to === 3 ? 90 :
+				v.to === 1 && h.to === 2 ? 180 : 270;
 			return { facility: BRIDGE, x: cell.x, y: cell.y, rotation, conveyorPatternIndex: 0 };
 		}
 		// 分流器: 入力1・出力複数
@@ -2053,7 +2251,7 @@ class BusBuilder {
 			for (const rotation of [0, 90, 180, 270] as Rotation[]) {
 				const pattern = SPLITTER.patterns[0]!;
 				const ok = axes.every((ax) =>
-					pattern.some((c) => rotateDirection(c.from, rotation) === ax.from && rotateDirection(c.to, rotation) === ax.to));
+					pattern.some((c) => DIR_INDEX[rotateDirection(c.from, rotation)] === ax.from && DIR_INDEX[rotateDirection(c.to, rotation)] === ax.to));
 				if (ok) return { facility: SPLITTER, x: cell.x, y: cell.y, rotation, conveyorPatternIndex: 0 };
 			}
 		}
@@ -2061,7 +2259,7 @@ class BusBuilder {
 			for (const rotation of [0, 90, 180, 270] as Rotation[]) {
 				const pattern = CONVERGER.patterns[0]!;
 				const ok = axes.every((ax) =>
-					pattern.some((c) => rotateDirection(c.from, rotation) === ax.from && rotateDirection(c.to, rotation) === ax.to));
+					pattern.some((c) => DIR_INDEX[rotateDirection(c.from, rotation)] === ax.from && DIR_INDEX[rotateDirection(c.to, rotation)] === ax.to));
 				if (ok) return { facility: CONVERGER, x: cell.x, y: cell.y, rotation, conveyorPatternIndex: 0 };
 			}
 		}
@@ -2069,7 +2267,7 @@ class BusBuilder {
 		for (const rotation of [0, 90, 180, 270] as Rotation[]) {
 			for (let i = 0; i < BELT.patterns.length; i++) {
 				const c = BELT.patterns[i]![0]!;
-				if (rotateDirection(c.from, rotation) === ax.from && rotateDirection(c.to, rotation) === ax.to) {
+				if (DIR_INDEX[rotateDirection(c.from, rotation)] === ax.from && DIR_INDEX[rotateDirection(c.to, rotation)] === ax.to) {
 					return { facility: BELT, x: cell.x, y: cell.y, rotation, conveyorPatternIndex: i };
 				}
 			}
@@ -2140,20 +2338,35 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 		{ ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1 },
 		{ ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 },
 	];
+	// 監査は違反0の候補の完成確認にだけ先に行う。違反のある候補の
+	// 監査件数は「全候補が失敗したときの最良選び」にしか使わないため、
+	// その場合に限って後からまとめて数える (選ばれる候補は不変)。
+	// 候補ごとに監査すると、完成する規模でも失敗候補の分だけ
+	// 監査コストが積み上がっていた。
+	const failures: LayoutResult[] = [];
+	// assignQuad (自由割当ての二次コスト係数) は flex のときにしか
+	// 効かないため、flex=false で assignQuad だけが違う候補は配置も
+	// 配線も完全に同一になる。試行済みの実効パラメータで重複を除く。
+	const tried = new Set<string>();
+	for (const variant of candidates) {
+		const effective = variant.flex ? variant : { ...variant, assignQuad: base.assignQuad };
+		const key = JSON.stringify(effective);
+		if (tried.has(key)) continue;
+		tried.add(key);
+		const result = new BusBuilder(plan, patternId, variant).build();
+		if (result.violations.length === 0 && auditLayout(result).length === 0) return result;
+		failures.push(result);
+		// 区画上限を大きく超える規模では候補を増やしても収まらない
+		if (result.width > 84 || result.height > 84) break;
+	}
 	let best: LayoutResult | null = null;
 	let bestScore = Infinity;
-	for (const variant of candidates) {
-		const result = new BusBuilder(plan, patternId, variant).build();
-
-		const audit = auditLayout(result).length;
-		const score = (audit + result.violations.length) * 100000 + result.width * result.height;
+	for (const result of failures) {
+		const score = (auditLayout(result).length + result.violations.length) * 100000 + result.width * result.height;
 		if (score < bestScore) {
 			best = result;
 			bestScore = score;
 		}
-		if (audit === 0 && result.violations.length === 0) return result;
-		// 区画上限を大きく超える規模では候補を増やしても収まらない
-		if (result.width > 84 || result.height > 84) break;
 	}
 	return best;
 }
