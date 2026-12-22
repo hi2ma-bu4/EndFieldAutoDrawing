@@ -281,6 +281,13 @@ interface BusVariant {
 	splitShift: number;
 	/** 上辺ハブと最上段帯の間のチャネルを広げる行数 */
 	topGap: number;
+	/**
+	 * 交差セルを共有割引で引く方式。交差を空セル同単価にする方式は
+	 * ブリッジが減るが、小さい候補が完成しなくなって大きい候補へ
+	 * 進み外周面積が増えることがある。候補ごとに両方式を試し、
+	 * 小さい候補で完成する方を採るための切替。
+	 */
+	crossShare: boolean;
 }
 
 class BusBuilder {
@@ -332,7 +339,7 @@ class BusBuilder {
 	private pairItem: (ItemId | null)[] = new Array<ItemId | null>(64).fill(null);
 	private pairFlow = new Float64Array(64);
 
-	constructor(private plan: ProductionPlan, private patternId: HubPatternId = "wuling-city-free", private variant: BusVariant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0 }) {
+	constructor(private plan: ProductionPlan, private patternId: HubPatternId = "wuling-city-free", private variant: BusVariant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0, crossShare: false }) {
 		this.roles = deriveBusRoles(plan)!;
 		for (const rp of plan.recipes) {
 			const m = getMachine(rp.recipe.machineId);
@@ -1216,7 +1223,7 @@ class BusBuilder {
 	 */
 	private cellCost(
 		idx: number, from: number, to: number, item: ItemId, flow: number,
-		hard = false, mergesKnown?: boolean,
+		hard = false, mergesKnown?: boolean, forbidCrossing = false,
 	): number | null {
 		if (this.solidGrid[idx]) return null;
 		// 履歴コストは上限を付けて、良いチャネルセルが永久に毒されないようにする
@@ -1226,7 +1233,16 @@ class BusBuilder {
 		if (!axes || axes.length === 0) return base + history * 0.5;
 		if (this.axesFeasibleWith(axes, from, to, item, flow)) {
 			const merges = mergesKnown ?? axes.some((ax) => ax.from === from && ax.to === to);
-			return (merges ? 0.01 : this.shareCost) + this.outsideCost[idx]! * 0.3 + history * 0.25;
+			if (merges) return 0.01 + this.outsideCost[idx]! * 0.3 + history * 0.25;
+			// 直交交差はブリッジ施設を1個消費する。共有割引 (shareCost)
+			// のままでは空セルより交差が安くなり、ほどけば不要な交差を
+			// 積極的に作って螺旋状に絡む。交差は空セルと同単価にし、
+			// 割引は分流・合流の共有だけに残す (上乗せを大きくすると
+			// 交渉型配線が完成しなくなるため、同単価が上限)。
+			const straight = (from ^ 1) === to;
+			const crossing = straight && axes.some((ax) => (ax.from ^ 1) === ax.to && (ax.to >= 2) !== (to >= 2));
+			if (crossing) return forbidCrossing ? null : this.variant.crossShare ? this.shareCost + this.outsideCost[idx]! * 0.3 + history * 0.25 : base + history * 0.25;
+			return this.shareCost + this.outsideCost[idx]! * 0.3 + history * 0.25;
 		}
 		if (hard) return null;
 		// 競合許容で引く場合は高コストで価格付けする (ブロッカー特定用)
@@ -1238,7 +1254,10 @@ class BusBuilder {
 	 * 方向はDIRSの添字で扱い、ヒープは型付き配列を再利用する。近傍の
 	 * 生成順・コスト・ヒープの比較は従来と同一で、経路の選択は変わらない。
 	 */
-	private routeLane(lane: Lane, hard = false): boolean {
+	private routeLane(
+		lane: Lane, hard = false,
+		opts?: { forbidCrossing?: boolean; bounds?: { minX: number; minY: number; maxX: number; maxY: number } },
+	): boolean {
 		const gridMinX = this.gridMinX;
 		const gridMinY = this.gridMinY;
 		const gridW = this.gridW;
@@ -1303,7 +1322,7 @@ class BusBuilder {
 		for (let to = 0; to < 4; to++) {
 			if (to === startFrom) continue;
 			if (startIdx === goalIdx && to !== goalTo) continue;
-			const c = this.cellCost(startIdx, startFrom, to, lane.item, lane.flow, hard);
+			const c = this.cellCost(startIdx, startFrom, to, lane.item, lane.flow, hard, undefined, opts?.forbidCrossing);
 			if (c === null) continue;
 			const node = startIdx * 16 + startFrom * 4 + to;
 			gGen[node] = gen;
@@ -1347,6 +1366,11 @@ class BusBuilder {
 			const ngx = cellGX[idx]! + DIR_DX[to]!;
 			const ngy = cellGY[idx]! + DIR_DY[to]!;
 			if (ngx < 0 || ngy < 0 || ngx >= gridW || ngy >= gridH) continue;
+			if (opts?.bounds) {
+				const wx = gridMinX + ngx;
+				const wy = gridMinY + ngy;
+				if (wx < opts.bounds.minX || wx > opts.bounds.maxX || wy < opts.bounds.minY || wy > opts.bounds.maxY) continue;
+			}
 			const nIdx = idx + deltaIdx[to]!;
 			if (solidGrid[nIdx]) continue;
 			const nFrom = to ^ 1;
@@ -1383,7 +1407,7 @@ class BusBuilder {
 					// 以下なら更新されないことが確定するため省略する
 					// (判定結果は従来と同一)。
 					if (gGen[nNode] === gen && gScore[nNode]! <= gNode + (merges ? 0.01 : 0.4) + turn) continue;
-					const c = this.cellCost(nIdx, nFrom, nTo, lane.item, lane.flow, hard, merges);
+					const c = this.cellCost(nIdx, nFrom, nTo, lane.item, lane.flow, hard, merges, opts?.forbidCrossing);
 					if (c === null) continue;
 					const g = gNode + c + turn;
 					if (gGen[nNode] === gen && gScore[nNode]! <= g) continue;
@@ -1650,6 +1674,107 @@ class BusBuilder {
 		if (globalBest) {
 			restore(globalBest);
 			failed = [...globalBest.failed];
+		}
+		/* ---- Phase C: 内側の空きで交差をほどく ----
+		 * 完成した配線でも、交差 (ブリッジ) の多くは内側の空きセルを
+		 * 使えば回避できる。ブリッジに関わるレーンを1本ずつ剥がし、
+		 * 交差禁止・現在の外接範囲内だけで引き直し、ブリッジ総数が
+		 * 減る場合だけ採用する。外接は広がらず、完成状態も壊れない
+		 * (失敗・悪化した引き直しは元へ戻す) ため、面積と引き換えに
+		 * ならない範囲でだけブリッジが減る。 */
+		if (failed.length === 0 && permanentFailed.length === 0) {
+			const isBridgeCell = (idx: number): boolean => {
+				const axes = this.cellAxes[idx];
+				if (!axes || axes.length === 0) return false;
+				const pairs = this.collapseAxes(axes);
+				return !!pairs && pairs.length === 2 &&
+					pairs.every((p) => (p.from ^ 1) === p.to) &&
+					(pairs[0]!.to < 2) !== (pairs[1]!.to < 2);
+			};
+			const metrics = () => {
+				let bridges = 0;
+				let beltCells = 0;
+				for (let idx = 0; idx < this.cellAxes.length; idx++) {
+					if (!this.cellAxes[idx]?.length) continue;
+					beltCells++;
+					if (isBridgeCell(idx)) bridges++;
+				}
+				return { bridges, beltCells };
+			};
+			// 現在の外接 (固体+ベルト)。引き直しはこの内側に限る。
+			const bounds = { ...this.solidBBox };
+			for (let idx = 0; idx < this.cellAxes.length; idx++) {
+				if (!this.cellAxes[idx]?.length) continue;
+				const x = this.gridMinX + (idx % this.gridW);
+				const y = this.gridMinY + ((idx / this.gridW) | 0);
+				bounds.minX = Math.min(bounds.minX, x);
+				bounds.maxX = Math.max(bounds.maxX, x);
+				bounds.minY = Math.min(bounds.minY, y);
+				bounds.maxY = Math.max(bounds.maxY, y);
+			}
+			for (let pass = 0; pass < 4; pass++) {
+				const involved = routable
+					.map((lane) => ({
+						lane,
+						bridges: (lane.cells ?? []).filter((c) => isBridgeCell(this.cellIndex(c.x, c.y))).length,
+					}))
+					.filter((x) => x.bridges > 0)
+					.sort((a, b) => b.bridges - a.bridges || dist(a.lane) - dist(b.lane));
+				if (involved.length === 0) break;
+				let improved = false;
+				for (const { lane } of involved) {
+					if (!lane.cells || !lane.pathAxes) continue;
+					// このパスで既にほどけたレーンは対象外
+					if (!lane.cells.some((c) => isBridgeCell(this.cellIndex(c.x, c.y)))) continue;
+					// 交差相手も一緒に剥がす。片方だけでは、相手の幹線が
+					// 全幅を横切っていて迂回路が無いことが多い。両方を
+					// 交差禁止で引き直せば、空き側へ寄せ合ってほどける。
+					const partners = new Set<Lane>();
+					for (const c of lane.cells) {
+						const idx = this.cellIndex(c.x, c.y);
+						if (!isBridgeCell(idx)) continue;
+						for (const ax of this.cellAxes[idx] ?? []) {
+							if (ax.lane !== lane) partners.add(ax.lane);
+						}
+					}
+					const group = [lane, ...partners].filter((l) => l.cells && l.pathAxes);
+					if (group.length > 6) group.length = 1;
+					const before = metrics();
+					const saved = new Map(group.map((l) => [l, { cells: [...l.cells!], pathAxes: [...l.pathAxes!] }]));
+					const restoreGroup = () => {
+						for (const l of group) {
+							this.removeLaneAxes(l);
+							const s = saved.get(l)!;
+							l.cells = [...s.cells];
+							l.pathAxes = [...s.pathAxes];
+							this.addLaneAxes(l);
+						}
+					};
+					let accepted = false;
+					// 単体・対象先行・相手先行を試す。順序で結果が変わる。
+					const attempts: Lane[][] = group.length > 1
+						? [[lane], group, [...group].reverse()]
+						: [group];
+					for (const order of attempts) {
+						restoreGroup();
+						for (const l of order) this.removeLaneAxes(l);
+						let ok = true;
+						for (const l of order) {
+							if (!this.routeLane(l, true, { forbidCrossing: true, bounds })) { ok = false; break; }
+						}
+						if (!ok) continue;
+						const after = metrics();
+						if (after.bridges < before.bridges ||
+							(after.bridges === before.bridges && after.beltCells < before.beltCells)) {
+							accepted = true;
+							break;
+						}
+					}
+					if (accepted) improved = true;
+					else restoreGroup();
+				}
+				if (!improved) break;
+			}
 		}
 		for (const lane of [...permanentFailed, ...failed]) {
 			this.violations.push(
@@ -2105,6 +2230,24 @@ class BusBuilder {
 		return sources;
 	}
 
+	/**
+	 * 配置だけを行ったときの外接面積。候補を面積順に試すための
+	 * 見積もりで、配線による膨らみは含まない。配置重複がある
+	 * 候補は完成しないため無限大を返す。
+	 */
+	placementArea(): number {
+		this.layoutFromPlan();
+		if (this.violations.length > 0) return Infinity;
+		let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+		for (const pf of this.facilities) {
+			const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+			minX = Math.min(minX, pf.x); minY = Math.min(minY, pf.y);
+			maxX = Math.max(maxX, pf.x + w - 1); maxY = Math.max(maxY, pf.y + h - 1);
+		}
+		if (this.fixedHub) { minX = 0; minY = 0; }
+		return (maxX - minX + 1) * (maxY - minY + 1);
+	}
+
 	build(): LayoutResult {
 		const sources = this.layoutFromPlan();
 		if (this.violations.length > 0) {
@@ -2292,7 +2435,7 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	const fixed = hubPattern(patternId).placement === "fixed-perimeter";
 	const large = plan.totalMachines > 40;
 	const primaryFlex = fixed && large;
-	const base = { widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0 };
+	const base = { widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0, crossShare: false };
 	// 候補の順序は外周面積が増えないものを先にする。台数が基本単位の
 	// 倍数でない規模では帯ピッチのずれで配線が最後の数本で詰まるため、
 	// チャネルを1行広げる (gapBonus) 候補と、植物ループの上下分割・
@@ -2313,6 +2456,11 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	// ビルダーへ落ちていた規模だけで、候補追加の時間はその経路より
 	// 短い。
 	const perturbations: Partial<BusVariant>[] = [
+		// 配置寸法を増やさない摂動 (割当て係数) と内容幅を狭める摂動の
+		// 組合せ。チャネル拡張 (gapBonus) は高さを増やすため、狭い
+		// 配置のまま割当てだけ変えて完成する候補を先に拾う。
+		{ assignQuad: 0 },
+		{ widthBonus: -2, assignQuad: 0 },
 		{ splitShift: -1, gapBonus: 1 },
 		{ widthBonus: -2, gapBonus: 1 },
 		{ gapBonus: 1 },
@@ -2333,7 +2481,12 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 		{ ...base, flex: !primaryFlex, topGap: 1, seed: 1 },
 		{ ...base, flex: !primaryFlex, topGap: 1, assignQuad: 0 },
 		...perturbations.map((p) => ({ ...base, flex: !primaryFlex, ...p })),
-		// 第3段: 軸を跨いだ摂動の組合せ
+		// 第3段: 軸を跨いだ摂動の組合せ。配線順序のジッタ (seed) が
+		// 無い組合せも含める (seed有りだけでは完成寸法が膨らむ規模がある)。
+		{ ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, topGap: 1 },
+		{ ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0 },
+		{ ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, topGap: 1 },
+		{ ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0 },
 		{ ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 },
 		{ ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1 },
 		{ ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 },
@@ -2348,16 +2501,61 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	// 効かないため、flex=false で assignQuad だけが違う候補は配置も
 	// 配線も完全に同一になる。試行済みの実効パラメータで重複を除く。
 	const tried = new Set<string>();
-	for (const variant of candidates) {
+	// 候補の定義順は摂動の種類で並んでいて面積順ではないため、
+	// 配置だけの外接面積で並べ替えてから試す。見るのは外周面積
+	// なので、小さい配置から完成を探すのが本筋で、最初に完成した
+	// 候補がほぼ最小面積になる。配線の膨らみで逆転する分だけ、
+	// 最初の完成から数候補先まで見て面積→ブリッジ数で選ぶ。
+	const ordered = candidates
+		.map((variant, i) => ({ variant, i, area: new BusBuilder(plan, patternId, variant).placementArea() }))
+		.sort((a, b) => a.area - b.area || a.i - b.i);
+	const allSuccesses: LayoutResult[] = [];
+	const bridgesOf = (r: LayoutResult) => r.facilities.filter((f) => f.facility.id === "Belt Bridge").length;
+	const bestArea = () => Math.min(...allSuccesses.map((r) => r.width * r.height));
+	let builds = 0;
+	const tryVariant = (variant: BusVariant): boolean => {
 		const effective = variant.flex ? variant : { ...variant, assignQuad: base.assignQuad };
 		const key = JSON.stringify(effective);
-		if (tried.has(key)) continue;
+		if (tried.has(key)) return false;
 		tried.add(key);
+		builds++;
 		const result = new BusBuilder(plan, patternId, variant).build();
-		if (result.violations.length === 0 && auditLayout(result).length === 0) return result;
 		failures.push(result);
-		// 区画上限を大きく超える規模では候補を増やしても収まらない
-		if (result.width > 84 || result.height > 84) break;
+		if (result.violations.length === 0 && auditLayout(result).length === 0) {
+			allSuccesses.push(result);
+			return true;
+		}
+		return false;
+	};
+	// 第1段: 定義順で最初の完成を確保する (従来の高速な経路)。
+	// 交差コストは同単価方式を先に試し、完成した候補では共有方式も
+	// 確認して面積→ブリッジ数で選ぶ。
+	for (const variant of candidates) {
+		if (tryVariant({ ...variant, crossShare: false })) {
+			tryVariant({ ...variant, crossShare: true });
+			break;
+		}
+	}
+	if (allSuccesses.length === 0) {
+		for (const variant of candidates) {
+			if (tryVariant({ ...variant, crossShare: true })) break;
+		}
+	} else {
+		// 第2段: 配置面積が現在の最良完成面積より小さい候補だけを
+		// 面積順に追加で試す。失敗候補の配線コストが積み上がらない
+		// よう追加試行数に上限を付ける (時間予算ではなく件数上限)。
+		for (const { variant, area } of ordered) {
+			if (area >= bestArea() || builds >= 20) break;
+			for (const crossShare of [false, true]) {
+				if (builds >= 20) break;
+				tryVariant({ ...variant, crossShare });
+			}
+		}
+	}
+	if (allSuccesses.length > 0) {
+		allSuccesses.sort((a, b) =>
+			a.width * a.height - b.width * b.height || bridgesOf(a) - bridgesOf(b));
+		return allSuccesses[0]!;
 	}
 	let best: LayoutResult | null = null;
 	let bestScore = Infinity;

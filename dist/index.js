@@ -2247,8 +2247,9 @@ function placeInfra(grid, blockTrunks = true, supplySlots = 30, coreX = CORE_X, 
   const fixed = pat.placement === "fixed-perimeter";
   if (fixed) supplySpines = [];
   const unloadersNeeded = Math.max(0, supplySlots - 3);
-  const topUnloaders = unloadersNeeded > 0 ? fixed && !pat.edges.includes("left") ? Math.max(16, unloadersNeeded) : 16 : 0;
-  const leftUnloaders = unloadersNeeded > 0 && (!fixed || pat.edges.includes("left")) ? supplySlots > 20 ? 18 : 10 : 0;
+  const freeOffered = unloadersNeeded > 0 ? unloadersNeeded + 2 : 0;
+  const topUnloaders = unloadersNeeded === 0 ? 0 : fixed ? pat.edges.includes("left") ? 16 : Math.max(16, unloadersNeeded) : Math.ceil(freeOffered * 0.6);
+  const leftUnloaders = unloadersNeeded === 0 || fixed && !pat.edges.includes("left") ? 0 : fixed ? supplySlots > 20 ? 18 : 10 : freeOffered - topUnloaders;
   const topSections = Math.min(Math.ceil(topUnloaders / 2), Math.max(1, Math.floor((coreX - 4) / DEPOT_BUS_SECTION.w)));
   const leftSections = Math.ceil(leftUnloaders / 2);
   const facilities = [];
@@ -2284,6 +2285,10 @@ function placeInfra(grid, blockTrunks = true, supplySlots = 30, coreX = CORE_X, 
       const port = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, 4, oy, 270)[0];
       sources.push({ kind: "unloader", port, item: null, remaining: BELT_RATE2, unloader: pf, used: false });
     }
+  }
+  const spineSectionsEach = Math.floor((PLOT_HEIGHT - 4) / DEPOT_BUS_SECTION.w);
+  if (pat.sectionLimit !== null && topSections + leftSections + supplySpines.length * spineSectionsEach > pat.sectionLimit) {
+    supplySpines = [];
   }
   if (supplySpines.length > 0) {
     for (const hubX of supplySpines) {
@@ -4969,7 +4974,7 @@ function isBusPlan(plan) {
   return plan.totalMachines >= 30 && deriveBusRoles(plan) !== null;
 }
 var BusBuilder = class {
-  constructor(plan, patternId = "wuling-city-free", variant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0 }) {
+  constructor(plan, patternId = "wuling-city-free", variant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0, crossShare: false }) {
     this.plan = plan;
     this.patternId = patternId;
     this.variant = variant;
@@ -5788,7 +5793,7 @@ var BusBuilder = class {
    * (交渉型輻輳制御: 競合を禁止せず価格付けし、反復で解消する)。
    * 方向はDIRSの添字。
    */
-  cellCost(idx, from, to, item, flow, hard = false, mergesKnown) {
+  cellCost(idx, from, to, item, flow, hard = false, mergesKnown, forbidCrossing = false) {
     if (this.solidGrid[idx]) return null;
     const history = Math.min(this.historyArr[idx], 4);
     const base = to >= 2 ? this.baseCostH[idx] : this.baseCostV[idx];
@@ -5796,7 +5801,11 @@ var BusBuilder = class {
     if (!axes || axes.length === 0) return base + history * 0.5;
     if (this.axesFeasibleWith(axes, from, to, item, flow)) {
       const merges = mergesKnown ?? axes.some((ax) => ax.from === from && ax.to === to);
-      return (merges ? 0.01 : this.shareCost) + this.outsideCost[idx] * 0.3 + history * 0.25;
+      if (merges) return 0.01 + this.outsideCost[idx] * 0.3 + history * 0.25;
+      const straight = (from ^ 1) === to;
+      const crossing = straight && axes.some((ax) => (ax.from ^ 1) === ax.to && ax.to >= 2 !== to >= 2);
+      if (crossing) return forbidCrossing ? null : this.variant.crossShare ? this.shareCost + this.outsideCost[idx] * 0.3 + history * 0.25 : base + history * 0.25;
+      return this.shareCost + this.outsideCost[idx] * 0.3 + history * 0.25;
     }
     if (hard) return null;
     return (base + history) * this.presentPenalty;
@@ -5806,7 +5815,7 @@ var BusBuilder = class {
    * 方向はDIRSの添字で扱い、ヒープは型付き配列を再利用する。近傍の
    * 生成順・コスト・ヒープの比較は従来と同一で、経路の選択は変わらない。
    */
-  routeLane(lane, hard = false) {
+  routeLane(lane, hard = false, opts) {
     const gridMinX = this.gridMinX;
     const gridMinY = this.gridMinY;
     const gridW = this.gridW;
@@ -5868,7 +5877,7 @@ var BusBuilder = class {
     for (let to = 0; to < 4; to++) {
       if (to === startFrom) continue;
       if (startIdx === goalIdx && to !== goalTo) continue;
-      const c = this.cellCost(startIdx, startFrom, to, lane.item, lane.flow, hard);
+      const c = this.cellCost(startIdx, startFrom, to, lane.item, lane.flow, hard, void 0, opts?.forbidCrossing);
       if (c === null) continue;
       const node = startIdx * 16 + startFrom * 4 + to;
       gGen[node] = gen;
@@ -5911,6 +5920,11 @@ var BusBuilder = class {
       const ngx = cellGX[idx] + DIR_DX[to];
       const ngy = cellGY[idx] + DIR_DY[to];
       if (ngx < 0 || ngy < 0 || ngx >= gridW || ngy >= gridH) continue;
+      if (opts?.bounds) {
+        const wx = gridMinX + ngx;
+        const wy = gridMinY + ngy;
+        if (wx < opts.bounds.minX || wx > opts.bounds.maxX || wy < opts.bounds.minY || wy > opts.bounds.maxY) continue;
+      }
       const nIdx = idx + deltaIdx[to];
       if (solidGrid[nIdx]) continue;
       const nFrom = to ^ 1;
@@ -5942,7 +5956,7 @@ var BusBuilder = class {
           const nNode = nIdx * 16 + nFrom * 4 + nTo;
           const merges = (axisMask & 1 << nFrom * 4 + nTo) !== 0;
           if (gGen[nNode] === gen && gScore[nNode] <= gNode + (merges ? 0.01 : 0.4) + turn) continue;
-          const c = this.cellCost(nIdx, nFrom, nTo, lane.item, lane.flow, hard, merges);
+          const c = this.cellCost(nIdx, nFrom, nTo, lane.item, lane.flow, hard, merges, opts?.forbidCrossing);
           if (c === null) continue;
           const g = gNode + c + turn;
           if (gGen[nNode] === gen && gScore[nNode] <= g) continue;
@@ -6178,6 +6192,89 @@ var BusBuilder = class {
     if (globalBest) {
       restore(globalBest);
       failed = [...globalBest.failed];
+    }
+    if (failed.length === 0 && permanentFailed.length === 0) {
+      const isBridgeCell = (idx) => {
+        const axes = this.cellAxes[idx];
+        if (!axes || axes.length === 0) return false;
+        const pairs = this.collapseAxes(axes);
+        return !!pairs && pairs.length === 2 && pairs.every((p) => (p.from ^ 1) === p.to) && pairs[0].to < 2 !== pairs[1].to < 2;
+      };
+      const metrics = () => {
+        let bridges = 0;
+        let beltCells = 0;
+        for (let idx = 0; idx < this.cellAxes.length; idx++) {
+          if (!this.cellAxes[idx]?.length) continue;
+          beltCells++;
+          if (isBridgeCell(idx)) bridges++;
+        }
+        return { bridges, beltCells };
+      };
+      const bounds = { ...this.solidBBox };
+      for (let idx = 0; idx < this.cellAxes.length; idx++) {
+        if (!this.cellAxes[idx]?.length) continue;
+        const x = this.gridMinX + idx % this.gridW;
+        const y = this.gridMinY + (idx / this.gridW | 0);
+        bounds.minX = Math.min(bounds.minX, x);
+        bounds.maxX = Math.max(bounds.maxX, x);
+        bounds.minY = Math.min(bounds.minY, y);
+        bounds.maxY = Math.max(bounds.maxY, y);
+      }
+      for (let pass = 0; pass < 4; pass++) {
+        const involved = routable.map((lane) => ({
+          lane,
+          bridges: (lane.cells ?? []).filter((c) => isBridgeCell(this.cellIndex(c.x, c.y))).length
+        })).filter((x) => x.bridges > 0).sort((a, b) => b.bridges - a.bridges || dist(a.lane) - dist(b.lane));
+        if (involved.length === 0) break;
+        let improved = false;
+        for (const { lane } of involved) {
+          if (!lane.cells || !lane.pathAxes) continue;
+          if (!lane.cells.some((c) => isBridgeCell(this.cellIndex(c.x, c.y)))) continue;
+          const partners = /* @__PURE__ */ new Set();
+          for (const c of lane.cells) {
+            const idx = this.cellIndex(c.x, c.y);
+            if (!isBridgeCell(idx)) continue;
+            for (const ax of this.cellAxes[idx] ?? []) {
+              if (ax.lane !== lane) partners.add(ax.lane);
+            }
+          }
+          const group = [lane, ...partners].filter((l) => l.cells && l.pathAxes);
+          if (group.length > 6) group.length = 1;
+          const before = metrics();
+          const saved = new Map(group.map((l) => [l, { cells: [...l.cells], pathAxes: [...l.pathAxes] }]));
+          const restoreGroup = () => {
+            for (const l of group) {
+              this.removeLaneAxes(l);
+              const s = saved.get(l);
+              l.cells = [...s.cells];
+              l.pathAxes = [...s.pathAxes];
+              this.addLaneAxes(l);
+            }
+          };
+          let accepted = false;
+          const attempts = group.length > 1 ? [[lane], group, [...group].reverse()] : [group];
+          for (const order of attempts) {
+            restoreGroup();
+            for (const l of order) this.removeLaneAxes(l);
+            let ok = true;
+            for (const l of order) {
+              if (!this.routeLane(l, true, { forbidCrossing: true, bounds })) {
+                ok = false;
+                break;
+              }
+            }
+            if (!ok) continue;
+            const after = metrics();
+            if (after.bridges < before.bridges || after.bridges === before.bridges && after.beltCells < before.beltCells) {
+              accepted = true;
+              break;
+            }
+          }
+          if (accepted) improved = true;
+          else restoreGroup();
+        }
+        if (!improved) break;
+      }
     }
     for (const lane of [...permanentFailed, ...failed]) {
       this.violations.push(
@@ -6568,6 +6665,28 @@ var BusBuilder = class {
     }
     return sources;
   }
+  /**
+   * 配置だけを行ったときの外接面積。候補を面積順に試すための
+   * 見積もりで、配線による膨らみは含まない。配置重複がある
+   * 候補は完成しないため無限大を返す。
+   */
+  placementArea() {
+    this.layoutFromPlan();
+    if (this.violations.length > 0) return Infinity;
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const pf of this.facilities) {
+      const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+      minX = Math.min(minX, pf.x);
+      minY = Math.min(minY, pf.y);
+      maxX = Math.max(maxX, pf.x + w - 1);
+      maxY = Math.max(maxY, pf.y + h - 1);
+    }
+    if (this.fixedHub) {
+      minX = 0;
+      minY = 0;
+    }
+    return (maxX - minX + 1) * (maxY - minY + 1);
+  }
   build() {
     const sources = this.layoutFromPlan();
     if (this.violations.length > 0) {
@@ -6719,8 +6838,13 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
   const fixed = hubPattern(patternId).placement === "fixed-perimeter";
   const large = plan.totalMachines > 40;
   const primaryFlex = fixed && large;
-  const base = { widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0 };
+  const base = { widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0, crossShare: false };
   const perturbations = [
+    // 配置寸法を増やさない摂動 (割当て係数) と内容幅を狭める摂動の
+    // 組合せ。チャネル拡張 (gapBonus) は高さを増やすため、狭い
+    // 配置のまま割当てだけ変えて完成する候補を先に拾う。
+    { assignQuad: 0 },
+    { widthBonus: -2, assignQuad: 0 },
     { splitShift: -1, gapBonus: 1 },
     { widthBonus: -2, gapBonus: 1 },
     { gapBonus: 1 },
@@ -6741,22 +6865,59 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
     { ...base, flex: !primaryFlex, topGap: 1, seed: 1 },
     { ...base, flex: !primaryFlex, topGap: 1, assignQuad: 0 },
     ...perturbations.map((p) => ({ ...base, flex: !primaryFlex, ...p })),
-    // 第3段: 軸を跨いだ摂動の組合せ
+    // 第3段: 軸を跨いだ摂動の組合せ。配線順序のジッタ (seed) が
+    // 無い組合せも含める (seed有りだけでは完成寸法が膨らむ規模がある)。
+    { ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, topGap: 1 },
+    { ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0 },
+    { ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, topGap: 1 },
+    { ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0 },
     { ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 },
     { ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1 },
     { ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 }
   ];
   const failures = [];
   const tried = /* @__PURE__ */ new Set();
-  for (const variant of candidates) {
+  const ordered = candidates.map((variant, i) => ({ variant, i, area: new BusBuilder(plan, patternId, variant).placementArea() })).sort((a, b) => a.area - b.area || a.i - b.i);
+  const allSuccesses = [];
+  const bridgesOf = (r) => r.facilities.filter((f) => f.facility.id === "Belt Bridge").length;
+  const bestArea = () => Math.min(...allSuccesses.map((r) => r.width * r.height));
+  let builds = 0;
+  const tryVariant = (variant) => {
     const effective = variant.flex ? variant : { ...variant, assignQuad: base.assignQuad };
     const key5 = JSON.stringify(effective);
-    if (tried.has(key5)) continue;
+    if (tried.has(key5)) return false;
     tried.add(key5);
+    builds++;
     const result = new BusBuilder(plan, patternId, variant).build();
-    if (result.violations.length === 0 && auditLayout(result).length === 0) return result;
     failures.push(result);
-    if (result.width > 84 || result.height > 84) break;
+    if (result.violations.length === 0 && auditLayout(result).length === 0) {
+      allSuccesses.push(result);
+      return true;
+    }
+    return false;
+  };
+  for (const variant of candidates) {
+    if (tryVariant({ ...variant, crossShare: false })) {
+      tryVariant({ ...variant, crossShare: true });
+      break;
+    }
+  }
+  if (allSuccesses.length === 0) {
+    for (const variant of candidates) {
+      if (tryVariant({ ...variant, crossShare: true })) break;
+    }
+  } else {
+    for (const { variant, area } of ordered) {
+      if (area >= bestArea() || builds >= 20) break;
+      for (const crossShare of [false, true]) {
+        if (builds >= 20) break;
+        tryVariant({ ...variant, crossShare });
+      }
+    }
+  }
+  if (allSuccesses.length > 0) {
+    allSuccesses.sort((a, b) => a.width * a.height - b.width * b.height || bridgesOf(a) - bridgesOf(b));
+    return allSuccesses[0];
   }
   let best = null;
   let bestScore = Infinity;

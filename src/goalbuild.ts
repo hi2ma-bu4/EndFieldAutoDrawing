@@ -619,11 +619,25 @@ function placeInfra(grid: Grid, blockTrunks = true, supplySlots = 30, coreX = CO
 	// 内部の供給スパイン (自由配置の形) は固定パターンでは置けない。
 	if (fixed) supplySpines = [];
 	const unloadersNeeded = Math.max(0, supplySlots - 3);
-	// スロットは必要数ぴったりではなく選択肢として多めに用意する。
-	// 使われなかった搬出口とハブ部品は組み立て時に除去されるため、
-	// 選択肢の多さは占有に残らず、近い供給点を選べる利点だけが残る。
-	const topUnloaders = unloadersNeeded > 0 ? (fixed && !pat.edges.includes("left") ? Math.max(16, unloadersNeeded) : 16) : 0;
-	const leftUnloaders = unloadersNeeded > 0 && (!fixed || pat.edges.includes("left")) ? (supplySlots > 20 ? 18 : 10) : 0;
+	// 固定ハブではスロットを選択肢として多めに用意する (部品は常設で
+	// 上限も無く、使われなかった搬出口は除去される)。
+	// 自由配置 (武陵) ではそうはいかない: 部品には個数上限があり、
+	// 組み立て時の除去は「使われた最遠の搬出口より先」だけなので、
+	// 遠い候補を選ぶたびに途中の部品が全部残る。候補を固定ハブの
+	// L字そのままに16+10個も出すと、搬出口7個のラインで部品7個を
+	// 消費する贅沢配置になる。自由配置では必要数+予備2個だけを
+	// 上辺:左辺=6:4で分け、部品数はその分だけに抑える。
+	const freeOffered = unloadersNeeded > 0 ? unloadersNeeded + 2 : 0;
+	const topUnloaders = unloadersNeeded === 0
+		? 0
+		: fixed
+			? (pat.edges.includes("left") ? 16 : Math.max(16, unloadersNeeded))
+			: Math.ceil(freeOffered * 0.6);
+	const leftUnloaders = unloadersNeeded === 0 || (fixed && !pat.edges.includes("left"))
+		? 0
+		: fixed
+			? (supplySlots > 20 ? 18 : 10)
+			: freeOffered - topUnloaders;
 	const topSections = Math.min(Math.ceil(topUnloaders / 2), Math.max(1, Math.floor((coreX - 4) / DEPOT_BUS_SECTION.w)));
 	const leftSections = Math.ceil(leftUnloaders / 2);
 	const facilities: PlacedFacility[] = [];
@@ -677,6 +691,16 @@ function placeInfra(grid: Grid, blockTrunks = true, supplySlots = 30, coreX = CO
 	// モジュール境界の供給スパイン: ハブ部品を縦に連結し、両側に搬出口を
 	// 付ける。原料消費者が内側にあっても、供給は境界列から短く届く。
 	// 上辺スパインに接する位置から下へ伸ばすため、基礎まで連結する。
+	// ただしスパイン1本で部品を区画高さいっぱい (約9個) 消費する。
+	// 自由配置の部品上限を超える候補は、監査で必ず落ちるうえ上限の
+	// 贅沢使いになるため置かない (他候補で完成させる)。
+	const spineSectionsEach = Math.floor((PLOT_HEIGHT - 4) / DEPOT_BUS_SECTION.w);
+	if (
+		pat.sectionLimit !== null &&
+		topSections + leftSections + supplySpines.length * spineSectionsEach > pat.sectionLimit
+	) {
+		supplySpines = [];
+	}
 	if (supplySpines.length > 0) {
 		for (const hubX of supplySpines) {
 			for (let sy = 4; sy + DEPOT_BUS_SECTION.w <= PLOT_HEIGHT; sy += DEPOT_BUS_SECTION.w) {
