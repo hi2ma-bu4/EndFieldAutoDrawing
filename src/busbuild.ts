@@ -288,6 +288,12 @@ interface BusVariant {
 	 * 小さい候補で完成する方を採るための切替。
 	 */
 	crossShare: boolean;
+	/** 交渉型交差ほどき (Phase D) の反復数。0で無効 */
+	negotiated?: number;
+	negotiatedPenalty?: number;
+	negotiatedMode?: number;
+	negotiatedGroup?: number;
+	negotiatedOrders?: number;
 }
 
 class BusBuilder {
@@ -321,6 +327,7 @@ class BusBuilder {
 	private historyArr = new Float32Array(0);
 	private cellAxes: (BeltAxis[] | null)[] = [];
 	private presentPenalty = 1;
+	private crossPenaltyOverride: number | undefined = undefined;
 	private turnCost = 0.3;
 	private shareCost = 0.4;
 	private aStarGen = 0;
@@ -1241,7 +1248,7 @@ class BusBuilder {
 			// 交渉型配線が完成しなくなるため、同単価が上限)。
 			const straight = (from ^ 1) === to;
 			const crossing = straight && axes.some((ax) => (ax.from ^ 1) === ax.to && (ax.to >= 2) !== (to >= 2));
-			if (crossing) return forbidCrossing ? null : this.variant.crossShare ? this.shareCost + this.outsideCost[idx]! * 0.3 + history * 0.25 : base + history * 0.25;
+			if (crossing) return forbidCrossing ? null : this.variant.crossShare ? this.shareCost + this.outsideCost[idx]! * 0.3 + history * 0.25 : base + history * 0.25 + (this.crossPenaltyOverride ?? 0);
 			return this.shareCost + this.outsideCost[idx]! * 0.3 + history * 0.25;
 		}
 		if (hard) return null;
@@ -1774,6 +1781,127 @@ class BusBuilder {
 					else restoreGroup();
 				}
 				if (!improved) break;
+			}
+			/* ---- Phase D: 交渉型の交差ほどき ----
+			 * Phase C の交差禁止引き直しは、相手レーンが固定された状態で
+			 * 迂回路が無いと失敗する。ここでは交差に価格を付け、ブリッジに
+			 * 関わるレーンを順に剥がして引き直す。1本の引き直しで交差が
+			 * ゼロにならなくても減れば前進し、履歴コストで同じ交差セルへの
+			 * 再集中を避ける。外接範囲内に限定し、パス全体でブリッジが
+			 * 減った場合だけ採用する (悪化したら最良状態へ戻す)。 */
+			const negotiated = this.variant.negotiated ?? 0;
+			if (negotiated > 0 && metrics().bridges > 0) {
+				type SavedPath = { cells: { x: number; y: number }[]; pathAxes: { from: number; to: number }[] };
+				const saveAll = (): Map<Lane, SavedPath> =>
+					new Map(routable.filter((l) => l.cells && l.pathAxes).map((l) => [l, { cells: [...l.cells!], pathAxes: [...l.pathAxes!] }]));
+				const restoreAll = (saved: Map<Lane, SavedPath>) => {
+					this.clearRouting();
+					for (const [lane, path] of saved) {
+						lane.cells = [...path.cells];
+						lane.pathAxes = [...path.pathAxes];
+						this.addLaneAxes(lane);
+					}
+				};
+				let bestSaved = saveAll();
+				let bestBridges = metrics().bridges;
+				let stagnant = 0;
+				for (let iter = 0; iter < negotiated && bestBridges > 0 && stagnant < 2; iter++) {
+					// ブリッジセルへ履歴コストを積む
+					for (let idx = 0; idx < this.cellAxes.length; idx++) {
+						if (isBridgeCell(idx)) this.historyArr[idx] += 1.5;
+					}
+					const involved = routable
+						.map((lane) => ({
+							lane,
+							bridges: (lane.cells ?? []).filter((c) => isBridgeCell(this.cellIndex(c.x, c.y))).length,
+						}))
+						.filter((x) => x.bridges > 0)
+						.sort((a, b) => b.bridges - a.bridges || dist(a.lane) - dist(b.lane));
+					// 反復ごとに処理順を回して局所最適を避ける (決定的)
+					const rotate = involved.length ? iter % involved.length : 0;
+					const order = [...involved.slice(rotate), ...involved.slice(0, rotate)];
+					if (iter % 2 === 1) order.reverse();
+					this.crossPenaltyOverride = (this.variant.negotiatedPenalty ?? 12) * (1 + iter * 0.5);
+					const mode = this.variant.negotiatedMode ?? 0;
+					for (const { lane } of order) {
+						if (!lane.cells || !lane.pathAxes) continue;
+						if (!lane.cells.some((c) => isBridgeCell(this.cellIndex(c.x, c.y)))) continue;
+						if (mode >= 2) {
+							// 交差相手ごと剥がして順序を変えて引き直す
+							const partners = new Set<Lane>();
+							for (const c of lane.cells) {
+								const idx = this.cellIndex(c.x, c.y);
+								if (!isBridgeCell(idx)) continue;
+								for (const ax of this.cellAxes[idx] ?? []) if (ax.lane !== lane) partners.add(ax.lane);
+							}
+							const group = [lane, ...partners].filter((l) => l.cells && l.pathAxes).slice(0, this.variant.negotiatedGroup ?? 9);
+							const before = metrics().bridges;
+							const savedGroup = new Map(group.map((l) => [l, { cells: [...l.cells!], pathAxes: [...l.pathAxes!] } as SavedPath]));
+							let bestGroup: Map<Lane, SavedPath> | null = null;
+							let bestGroupBridges = before;
+							const orders: Lane[][] = [group, [...group].reverse(), [...group].sort((a, b) => dist(b) - dist(a)), [...group].sort((a, b) => dist(a) - dist(b))];
+							const extraOrders = this.variant.negotiatedOrders ?? 0;
+							for (let oi = 0; oi < extraOrders && group.length > 2; oi++) {
+								const rot = (oi % (group.length - 1)) + 1;
+								orders.push([...group.slice(rot), ...group.slice(0, rot)]);
+								orders.push([...group].sort((a, b) => {
+									const ha = ((a.from.x * 374761393 + a.from.y * 668265263 + a.to.x * 1274126177 + oi * 2246822519) >>> 0) % 1000;
+									const hb = ((b.from.x * 374761393 + b.from.y * 668265263 + b.to.x * 1274126177 + oi * 2246822519) >>> 0) % 1000;
+									return ha - hb;
+								}));
+							}
+							for (const ord of orders) {
+								for (const l of group) {
+									this.removeLaneAxes(l);
+									const sv = savedGroup.get(l)!;
+									l.cells = [...sv.cells]; l.pathAxes = [...sv.pathAxes]; this.addLaneAxes(l);
+								}
+								for (const l of ord) this.removeLaneAxes(l);
+								let ok = true;
+								for (const l of ord) if (!this.routeLane(l, true, { bounds })) { ok = false; break; }
+								if (!ok) continue;
+								const nowB = metrics().bridges;
+								if (nowB < bestGroupBridges) {
+									bestGroupBridges = nowB;
+									bestGroup = new Map(group.map((l) => [l, { cells: [...l.cells!], pathAxes: [...l.pathAxes!] } as SavedPath]));
+								}
+							}
+							const chosen = bestGroup ?? savedGroup;
+							for (const l of group) {
+								this.removeLaneAxes(l);
+								const sv = chosen.get(l)!;
+								l.cells = [...sv.cells]; l.pathAxes = [...sv.pathAxes]; this.addLaneAxes(l);
+							}
+							continue;
+						}
+						const saved: SavedPath = { cells: [...lane.cells], pathAxes: [...lane.pathAxes] };
+						const before = metrics().bridges;
+						this.removeLaneAxes(lane);
+						if (!this.routeLane(lane, true, { bounds })) {
+							lane.cells = saved.cells;
+							lane.pathAxes = saved.pathAxes;
+							this.addLaneAxes(lane);
+							continue;
+						}
+						// mode=1 はパス内の一時悪化を許す (パス末尾で最良へ戻す)
+						if (mode === 0 && metrics().bridges > before) {
+							this.removeLaneAxes(lane);
+							lane.cells = saved.cells;
+							lane.pathAxes = saved.pathAxes;
+							this.addLaneAxes(lane);
+						}
+					}
+					this.crossPenaltyOverride = undefined;
+					const now = metrics().bridges;
+					if (now < bestBridges) {
+						bestBridges = now;
+						bestSaved = saveAll();
+						stagnant = 0;
+					} else {
+						restoreAll(bestSaved);
+						stagnant++;
+					}
+				}
 			}
 		}
 		for (const lane of [...permanentFailed, ...failed]) {
@@ -2509,9 +2637,9 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	const ordered = candidates
 		.map((variant, i) => ({ variant, i, area: new BusBuilder(plan, patternId, variant).placementArea() }))
 		.sort((a, b) => a.area - b.area || a.i - b.i);
-	const allSuccesses: LayoutResult[] = [];
+	const allSuccesses: { result: LayoutResult; variant: BusVariant }[] = [];
 	const bridgesOf = (r: LayoutResult) => r.facilities.filter((f) => f.facility.id === "Belt Bridge").length;
-	const bestArea = () => Math.min(...allSuccesses.map((r) => r.width * r.height));
+	const bestArea = () => Math.min(...allSuccesses.map((e) => e.result.width * e.result.height));
 	let builds = 0;
 	const tryVariant = (variant: BusVariant): boolean => {
 		const effective = variant.flex ? variant : { ...variant, assignQuad: base.assignQuad };
@@ -2522,7 +2650,7 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 		const result = new BusBuilder(plan, patternId, variant).build();
 		failures.push(result);
 		if (result.violations.length === 0 && auditLayout(result).length === 0) {
-			allSuccesses.push(result);
+			allSuccesses.push({ result, variant });
 			return true;
 		}
 		return false;
@@ -2554,8 +2682,28 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	}
 	if (allSuccesses.length > 0) {
 		allSuccesses.sort((a, b) =>
-			a.width * a.height - b.width * b.height || bridgesOf(a) - bridgesOf(b));
-		return allSuccesses[0]!;
+			a.result.width * a.result.height - b.result.width * b.result.height || bridgesOf(a.result) - bridgesOf(b.result));
+		const best = allSuccesses[0]!;
+		// 採用候補だけ、交渉型の交差ほどき (Phase D) を有効にして
+		// 再ビルドする。面積が増えず監査0でブリッジが減る場合だけ
+		// 差し替える (面積と引き換えにブリッジを減らさない)。
+		if (bridgesOf(best.result) > 0) {
+			const refined = new BusBuilder(plan, patternId, {
+				...best.variant,
+				negotiated: 12,
+				negotiatedPenalty: 12,
+				negotiatedMode: 2,
+			}).build();
+			if (
+				refined.violations.length === 0 &&
+				auditLayout(refined).length === 0 &&
+				refined.width * refined.height <= best.result.width * best.result.height &&
+				bridgesOf(refined) < bridgesOf(best.result)
+			) {
+				return refined;
+			}
+		}
+		return best.result;
 	}
 	let best: LayoutResult | null = null;
 	let bestScore = Infinity;

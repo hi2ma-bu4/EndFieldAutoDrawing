@@ -5031,6 +5031,7 @@ var BusBuilder = class {
   historyArr = new Float32Array(0);
   cellAxes = [];
   presentPenalty = 1;
+  crossPenaltyOverride = void 0;
   turnCost = 0.3;
   shareCost = 0.4;
   aStarGen = 0;
@@ -5804,7 +5805,7 @@ var BusBuilder = class {
       if (merges) return 0.01 + this.outsideCost[idx] * 0.3 + history * 0.25;
       const straight = (from ^ 1) === to;
       const crossing = straight && axes.some((ax) => (ax.from ^ 1) === ax.to && ax.to >= 2 !== to >= 2);
-      if (crossing) return forbidCrossing ? null : this.variant.crossShare ? this.shareCost + this.outsideCost[idx] * 0.3 + history * 0.25 : base + history * 0.25;
+      if (crossing) return forbidCrossing ? null : this.variant.crossShare ? this.shareCost + this.outsideCost[idx] * 0.3 + history * 0.25 : base + history * 0.25 + (this.crossPenaltyOverride ?? 0);
       return this.shareCost + this.outsideCost[idx] * 0.3 + history * 0.25;
     }
     if (hard) return null;
@@ -6274,6 +6275,118 @@ var BusBuilder = class {
           else restoreGroup();
         }
         if (!improved) break;
+      }
+      const negotiated = this.variant.negotiated ?? 0;
+      if (negotiated > 0 && metrics().bridges > 0) {
+        const saveAll = () => new Map(routable.filter((l) => l.cells && l.pathAxes).map((l) => [l, { cells: [...l.cells], pathAxes: [...l.pathAxes] }]));
+        const restoreAll = (saved) => {
+          this.clearRouting();
+          for (const [lane, path] of saved) {
+            lane.cells = [...path.cells];
+            lane.pathAxes = [...path.pathAxes];
+            this.addLaneAxes(lane);
+          }
+        };
+        let bestSaved = saveAll();
+        let bestBridges = metrics().bridges;
+        let stagnant = 0;
+        for (let iter = 0; iter < negotiated && bestBridges > 0 && stagnant < 2; iter++) {
+          for (let idx = 0; idx < this.cellAxes.length; idx++) {
+            if (isBridgeCell(idx)) this.historyArr[idx] += 1.5;
+          }
+          const involved = routable.map((lane) => ({
+            lane,
+            bridges: (lane.cells ?? []).filter((c) => isBridgeCell(this.cellIndex(c.x, c.y))).length
+          })).filter((x) => x.bridges > 0).sort((a, b) => b.bridges - a.bridges || dist(a.lane) - dist(b.lane));
+          const rotate = involved.length ? iter % involved.length : 0;
+          const order = [...involved.slice(rotate), ...involved.slice(0, rotate)];
+          if (iter % 2 === 1) order.reverse();
+          this.crossPenaltyOverride = (this.variant.negotiatedPenalty ?? 12) * (1 + iter * 0.5);
+          const mode2 = this.variant.negotiatedMode ?? 0;
+          for (const { lane } of order) {
+            if (!lane.cells || !lane.pathAxes) continue;
+            if (!lane.cells.some((c) => isBridgeCell(this.cellIndex(c.x, c.y)))) continue;
+            if (mode2 >= 2) {
+              const partners = /* @__PURE__ */ new Set();
+              for (const c of lane.cells) {
+                const idx = this.cellIndex(c.x, c.y);
+                if (!isBridgeCell(idx)) continue;
+                for (const ax of this.cellAxes[idx] ?? []) if (ax.lane !== lane) partners.add(ax.lane);
+              }
+              const group = [lane, ...partners].filter((l) => l.cells && l.pathAxes).slice(0, this.variant.negotiatedGroup ?? 9);
+              const before2 = metrics().bridges;
+              const savedGroup = new Map(group.map((l) => [l, { cells: [...l.cells], pathAxes: [...l.pathAxes] }]));
+              let bestGroup = null;
+              let bestGroupBridges = before2;
+              const orders = [group, [...group].reverse(), [...group].sort((a, b) => dist(b) - dist(a)), [...group].sort((a, b) => dist(a) - dist(b))];
+              const extraOrders = this.variant.negotiatedOrders ?? 0;
+              for (let oi = 0; oi < extraOrders && group.length > 2; oi++) {
+                const rot = oi % (group.length - 1) + 1;
+                orders.push([...group.slice(rot), ...group.slice(0, rot)]);
+                orders.push([...group].sort((a, b) => {
+                  const ha = (a.from.x * 374761393 + a.from.y * 668265263 + a.to.x * 1274126177 + oi * 2246822519 >>> 0) % 1e3;
+                  const hb = (b.from.x * 374761393 + b.from.y * 668265263 + b.to.x * 1274126177 + oi * 2246822519 >>> 0) % 1e3;
+                  return ha - hb;
+                }));
+              }
+              for (const ord of orders) {
+                for (const l of group) {
+                  this.removeLaneAxes(l);
+                  const sv = savedGroup.get(l);
+                  l.cells = [...sv.cells];
+                  l.pathAxes = [...sv.pathAxes];
+                  this.addLaneAxes(l);
+                }
+                for (const l of ord) this.removeLaneAxes(l);
+                let ok = true;
+                for (const l of ord) if (!this.routeLane(l, true, { bounds })) {
+                  ok = false;
+                  break;
+                }
+                if (!ok) continue;
+                const nowB = metrics().bridges;
+                if (nowB < bestGroupBridges) {
+                  bestGroupBridges = nowB;
+                  bestGroup = new Map(group.map((l) => [l, { cells: [...l.cells], pathAxes: [...l.pathAxes] }]));
+                }
+              }
+              const chosen = bestGroup ?? savedGroup;
+              for (const l of group) {
+                this.removeLaneAxes(l);
+                const sv = chosen.get(l);
+                l.cells = [...sv.cells];
+                l.pathAxes = [...sv.pathAxes];
+                this.addLaneAxes(l);
+              }
+              continue;
+            }
+            const saved = { cells: [...lane.cells], pathAxes: [...lane.pathAxes] };
+            const before = metrics().bridges;
+            this.removeLaneAxes(lane);
+            if (!this.routeLane(lane, true, { bounds })) {
+              lane.cells = saved.cells;
+              lane.pathAxes = saved.pathAxes;
+              this.addLaneAxes(lane);
+              continue;
+            }
+            if (mode2 === 0 && metrics().bridges > before) {
+              this.removeLaneAxes(lane);
+              lane.cells = saved.cells;
+              lane.pathAxes = saved.pathAxes;
+              this.addLaneAxes(lane);
+            }
+          }
+          this.crossPenaltyOverride = void 0;
+          const now = metrics().bridges;
+          if (now < bestBridges) {
+            bestBridges = now;
+            bestSaved = saveAll();
+            stagnant = 0;
+          } else {
+            restoreAll(bestSaved);
+            stagnant++;
+          }
+        }
       }
     }
     for (const lane of [...permanentFailed, ...failed]) {
@@ -6880,7 +6993,7 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
   const ordered = candidates.map((variant, i) => ({ variant, i, area: new BusBuilder(plan, patternId, variant).placementArea() })).sort((a, b) => a.area - b.area || a.i - b.i);
   const allSuccesses = [];
   const bridgesOf = (r) => r.facilities.filter((f) => f.facility.id === "Belt Bridge").length;
-  const bestArea = () => Math.min(...allSuccesses.map((r) => r.width * r.height));
+  const bestArea = () => Math.min(...allSuccesses.map((e) => e.result.width * e.result.height));
   let builds = 0;
   const tryVariant = (variant) => {
     const effective = variant.flex ? variant : { ...variant, assignQuad: base.assignQuad };
@@ -6891,7 +7004,7 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
     const result = new BusBuilder(plan, patternId, variant).build();
     failures.push(result);
     if (result.violations.length === 0 && auditLayout(result).length === 0) {
-      allSuccesses.push(result);
+      allSuccesses.push({ result, variant });
       return true;
     }
     return false;
@@ -6916,8 +7029,20 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
     }
   }
   if (allSuccesses.length > 0) {
-    allSuccesses.sort((a, b) => a.width * a.height - b.width * b.height || bridgesOf(a) - bridgesOf(b));
-    return allSuccesses[0];
+    allSuccesses.sort((a, b) => a.result.width * a.result.height - b.result.width * b.result.height || bridgesOf(a.result) - bridgesOf(b.result));
+    const best2 = allSuccesses[0];
+    if (bridgesOf(best2.result) > 0) {
+      const refined = new BusBuilder(plan, patternId, {
+        ...best2.variant,
+        negotiated: 12,
+        negotiatedPenalty: 12,
+        negotiatedMode: 2
+      }).build();
+      if (refined.violations.length === 0 && auditLayout(refined).length === 0 && refined.width * refined.height <= best2.result.width * best2.result.height && bridgesOf(refined) < bridgesOf(best2.result)) {
+        return refined;
+      }
+    }
+    return best2.result;
   }
   let best = null;
   let bestScore = Infinity;
