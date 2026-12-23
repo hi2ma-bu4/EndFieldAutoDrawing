@@ -192,14 +192,18 @@ export function checkBounds(result: LayoutResult): string[] {
 		if (pf.x < allowedNegX || pf.y < allowedNegY) {
 			errors.push(`負座標の施設: ${pf.facility.name} (${pf.x},${pf.y})`);
 		}
-		if (pf.x + w > result.width || pf.y + h > result.height) {
+		if (!isFixedSection && (pf.x + w > result.width || pf.y + h > result.height)) {
 			errors.push(`外接矩形からはみ出す施設: ${pf.facility.name} (${pf.x},${pf.y}) ${w}x${h} (申告 ${result.width}x${result.height})`);
 		}
 		// 外接は設置範囲内の部分だけで測る (範囲外の半分は数えない)
 		minX = Math.min(minX, Math.max(pf.x, 0));
 		minY = Math.min(minY, Math.max(pf.y, 0));
-		maxX = Math.max(maxX, pf.x + w - 1);
-		maxY = Math.max(maxY, pf.y + h - 1);
+		maxX = Math.max(maxX, isFixedSection ? Math.min(pf.x + w - 1, result.width - 1) : pf.x + w - 1);
+		maxY = Math.max(maxY, isFixedSection ? Math.min(pf.y + h - 1, result.height - 1) : pf.y + h - 1);
+	}
+	// マップは固定サイズ。可変サイズで膨らませず、範囲内に収めるのが前提。
+	if (pat.areaSide !== null && (result.width > pat.areaSide || result.height > pat.areaSide)) {
+		errors.push(`マップ固定サイズ超過: ${result.width}x${result.height} > ${pat.areaSide}x${pat.areaSide} (${pat.name}${pat.areaSideConfirmed ? "" : "、サイズは参考値"})`);
 	}
 	if (result.facilities.length > 0) {
 		if (minX !== 0 || minY !== 0) {

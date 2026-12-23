@@ -7,12 +7,25 @@
  *   部品 (8x4) は設置範囲の境界を跨ぎ、半分が範囲外に出る。範囲内を
  *   占有するのは内側の半分 (深さ2マス) だけである。
  * - 四号谷地・中枢: ハブは隣り合う二辺に沿ったL字型で大きい
- *   (note 2件で確認)。中枢エリア最大拡張時は70x70=4900マス。
- * - 四号谷地・その他 (サブ協約核心): 面積が狭く (最大40x40=1600マス)、
- *   ハブは1辺のみに配置される (GameWith サブ協約核心)。中枢の2辺
- *   (L字) とは別ルールで、本ツールではその1辺を上辺として扱う。
+ *   (note 2件で確認)。
+ * - 四号谷地・その他 (サブ協約核心): 面積が狭く、ハブは1辺のみに
+ *   配置される (GameWith サブ協約核心)。中枢の2辺 (L字) とは別
+ *   ルールで、本ツールではその1辺を上辺として扱う。
  * - 武陵: 基礎を起点に部品をエリア内へ自由配置できる。部品の設置上限は
  *   マップごとに異なり、武陵城25個・景玉谷12個・首礎12個 (最大拡張時)。
+ *
+ * エリア最大拡張時の一辺 (areaSide) の出典と確度 (2026-12-23調査、
+ * 詳細は docs/depot-bus-spec.md):
+ * - 武陵城80・景玉谷50・首礎50: 確定。Wikiの拡張表 (景玉谷・首礎は
+ *   30→40→50) と、武陵城は藍図作者の明記+複数図面の外接が一致。
+ * - 四号谷地サブ40: 源石研究パーク・エネルギー高地はWiki拡張表で確定。
+ *   谷地通路 (仮設居住地) は寸法の明記出典が無く未確定だが、同じ
+ *   サブ協約核心として40を設計目標に使う。
+ * - 四号谷地・中枢70: 参考値 (有力だが確定ではない)。中国語記事の
+ *   「地図の有効範囲70x70」と最終図面2件の外接70x70が傍証だが、
+ *   公式・Wikiの寸法表は無く、80説の反証もある。ユーザーの方針
+ *   「固定サイズで収める」に従い70を設計目標とし、監査文面にも
+ *   参考値であることを明示する。確定情報が出たらここを直す。
  * - 基礎4x4・部品8x4・搬出口/搬入口3x1、いずれも消費電力0。
  *
  * 占有幅は場所で異なる: 固定ハブでは辺ごとに占有する長さ (エリアの
@@ -53,16 +66,22 @@ export interface HubPattern {
 	insideDepth: number;
 	/** 常設で撤去できず、障害物として配置計算に入れるか */
 	permanentObstacle: boolean;
-	/** エリア最大拡張時の一辺 (マス)。未確認・自由配置ではnull */
+	/**
+	 * エリア最大拡張時の一辺 (マス)。固定サイズで、この範囲内に
+	 * 収めるのが設計前提。出典と確度は冒頭コメント参照 (中枢70は
+	 * 参考値、他は確定または一部未確定)。
+	 */
 	areaSide: number | null;
+	/** areaSideが複数出典で確定しているか。falseは参考値 (設計目標) */
+	areaSideConfirmed: boolean;
 }
 
 export const HUB_PATTERNS: readonly HubPattern[] = [
-	{ id: "valley-core-fixed", name: "四号谷地・中枢エリア（外周固定・L字型・半分は範囲外）", placement: "fixed-perimeter", shape: "L字型（上辺+左辺）", baseRequired: false, sectionLimit: null, edges: ["top", "left"], insideDepth: 2, permanentObstacle: true, areaSide: 70 },
-	{ id: "valley-sub-fixed", name: "四号谷地・その他エリア（外周固定・一辺のみ・半分は範囲外）", placement: "fixed-perimeter", shape: "一辺のみ（上辺）", baseRequired: false, sectionLimit: null, edges: ["top"], insideDepth: 2, permanentObstacle: true, areaSide: 40 },
-	{ id: "wuling-city-free", name: "武陵城（自由配置・部品上限25）", placement: "free", shape: "自由", baseRequired: true, sectionLimit: 25, edges: [], insideDepth: 4, permanentObstacle: false, areaSide: null },
-	{ id: "wuling-jingyu-free", name: "武陵・景玉谷（自由配置・部品上限12）", placement: "free", shape: "自由", baseRequired: true, sectionLimit: 12, edges: [], insideDepth: 4, permanentObstacle: false, areaSide: null },
-	{ id: "wuling-shouso-free", name: "武陵・首礎（自由配置・部品上限12）", placement: "free", shape: "自由", baseRequired: true, sectionLimit: 12, edges: [], insideDepth: 4, permanentObstacle: false, areaSide: null },
+	{ id: "valley-core-fixed", name: "四号谷地・中枢エリア（外周固定・L字型・半分は範囲外）", placement: "fixed-perimeter", shape: "L字型（上辺+左辺）", baseRequired: false, sectionLimit: null, edges: ["top", "left"], insideDepth: 2, permanentObstacle: true, areaSide: 70, areaSideConfirmed: false },
+	{ id: "valley-sub-fixed", name: "四号谷地・その他エリア（外周固定・一辺のみ・半分は範囲外）", placement: "fixed-perimeter", shape: "一辺のみ（上辺）", baseRequired: false, sectionLimit: null, edges: ["top"], insideDepth: 2, permanentObstacle: true, areaSide: 40, areaSideConfirmed: false },
+	{ id: "wuling-city-free", name: "武陵城（自由配置・部品上限25）", placement: "free", shape: "自由", baseRequired: true, sectionLimit: 25, edges: [], insideDepth: 4, permanentObstacle: false, areaSide: 80, areaSideConfirmed: true },
+	{ id: "wuling-jingyu-free", name: "武陵・景玉谷（自由配置・部品上限12）", placement: "free", shape: "自由", baseRequired: true, sectionLimit: 12, edges: [], insideDepth: 4, permanentObstacle: false, areaSide: 50, areaSideConfirmed: true },
+	{ id: "wuling-shouso-free", name: "武陵・首礎（自由配置・部品上限12）", placement: "free", shape: "自由", baseRequired: true, sectionLimit: 12, edges: [], insideDepth: 4, permanentObstacle: false, areaSide: 50, areaSideConfirmed: true },
 ] as const;
 
 export function hubPattern(id: HubPatternId | undefined): HubPattern {
