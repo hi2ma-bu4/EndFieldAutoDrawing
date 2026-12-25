@@ -4005,6 +4005,13 @@ export function* buildLayoutOptimizedSteps(plan: ProductionPlan, search: LayoutS
 		yield { stage: "共有幹線配置", detail: "帯配置と幹線配線", fraction: 0.1 };
 		const exact = planProductionExact(plan.targetItem, plan.requestedRate * 60);
 		const bus = buildBusLayout(exact, search.hubPattern);
+		// 小さい固定マップで幹線が僅差で完成しない場合、汎用経路の
+		// 長時間探索 (90秒予算) へ落としても完成せず結果も悪いため、
+		// 幹線の最良候補をそのまま返す。
+		const busSide = hubPattern(search.hubPattern).areaSide;
+		if (bus && busSide !== null && busSide <= 50 && bus.violations.length > 0 && bus.violations.length <= 10) {
+			return bus;
+		}
 		if (bus && bus.violations.length === 0 && auditLayout(bus).length === 0) {
 			if (exact.totalMachines !== plan.totalMachines) {
 				bus.fallbackNote =

@@ -662,7 +662,12 @@ function placeInfra(grid: Grid, blockTrunks = true, supplySlots = 30, coreX = CO
 		: fixed
 			? (supplySlots > 20 ? 18 : 10)
 			: freeOffered - topUnloaders;
-	const topSections = Math.min(Math.ceil(topUnloaders / 2), Math.max(1, Math.floor((coreX - 4) / DEPOT_BUS_SECTION.w)));
+	// 固定ハブの部品列は核心位置ではなく辺いっぱいに常設される。
+	// 核心のxで頭打ちすると、小さいマップ (その他40) では上辺搬出口
+	// スロットが核心手前で止まり、原料供給が構造的に不足して完成しない。
+	const topSections = fixed
+		? Math.ceil(Math.max(0, grid.w - 4) / DEPOT_BUS_SECTION.w)
+		: Math.min(Math.ceil(topUnloaders / 2), Math.max(1, Math.floor((coreX - 4) / DEPOT_BUS_SECTION.w)));
 	const leftSections = Math.min(Math.ceil(leftUnloaders / 2), Math.max(0, Math.floor((grid.h - 4) / DEPOT_BUS_SECTION.w)));
 	const facilities: PlacedFacility[] = [];
 	const sources: SourcePort[] = [];
@@ -699,6 +704,7 @@ function placeInfra(grid: Grid, blockTrunks = true, supplySlots = 30, coreX = CO
 	// 倉庫搬出口スロット: 上辺スパインの下側 (回転0、ポートは下向き)
 	for (let i = 0, sx = 4; i < topSections; i++, sx += DEPOT_BUS_SECTION.w) {
 		for (const ox of [sx, sx + 3]) {
+			if (ox + DEPOT_UNLOADER.w > grid.w) continue;
 			const pf: PlacedFacility = { facility: DEPOT_UNLOADER, x: ox, y: 4, rotation: 0 };
 			const port = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, ox, 4, 0)[0]!;
 			sources.push({ kind: "unloader", port, item: null, remaining: BELT_RATE, unloader: pf, used: false });

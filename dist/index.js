@@ -1242,16 +1242,17 @@ function completeFixedHub(facilities, width, height, patternId) {
   const sections = [];
   let newWidth = width;
   let newHeight = height;
+  const side = pat.areaSide ?? Infinity;
   if (pat.edges.includes("top")) {
     for (let x = -6; x < width; x += DEPOT_BUS_SECTION.w) {
       sections.push({ facility: DEPOT_BUS_SECTION, x, y: -out, rotation: 0 });
-      newWidth = Math.max(newWidth, x + DEPOT_BUS_SECTION.w);
+      newWidth = Math.max(newWidth, Math.min(x + DEPOT_BUS_SECTION.w, Math.max(width, side)));
     }
   }
   if (pat.edges.includes("left")) {
     for (let y = depth; y < height; y += DEPOT_BUS_SECTION.w) {
       sections.push({ facility: DEPOT_BUS_SECTION, x: -out, y, rotation: 90 });
-      newHeight = Math.max(newHeight, y + DEPOT_BUS_SECTION.w);
+      newHeight = Math.max(newHeight, Math.min(y + DEPOT_BUS_SECTION.w, Math.max(height, side)));
     }
   }
   const occupied = /* @__PURE__ */ new Set();
@@ -2271,7 +2272,7 @@ function placeInfra(grid, blockTrunks = true, supplySlots = 30, coreX = CORE_X, 
   const freeOffered = unloadersNeeded > 0 ? unloadersNeeded + 2 : 0;
   const topUnloaders = unloadersNeeded === 0 ? 0 : fixed ? pat.edges.includes("left") ? 16 : Math.max(16, unloadersNeeded) : Math.ceil(freeOffered * 0.6);
   const leftUnloaders = unloadersNeeded === 0 || fixed && !pat.edges.includes("left") ? 0 : fixed ? supplySlots > 20 ? 18 : 10 : freeOffered - topUnloaders;
-  const topSections = Math.min(Math.ceil(topUnloaders / 2), Math.max(1, Math.floor((coreX - 4) / DEPOT_BUS_SECTION.w)));
+  const topSections = fixed ? Math.ceil(Math.max(0, grid.w - 4) / DEPOT_BUS_SECTION.w) : Math.min(Math.ceil(topUnloaders / 2), Math.max(1, Math.floor((coreX - 4) / DEPOT_BUS_SECTION.w)));
   const leftSections = Math.min(Math.ceil(leftUnloaders / 2), Math.max(0, Math.floor((grid.h - 4) / DEPOT_BUS_SECTION.w)));
   const facilities = [];
   const sources = [];
@@ -2295,6 +2296,7 @@ function placeInfra(grid, blockTrunks = true, supplySlots = 30, coreX = CORE_X, 
   const deliveryPorts = globalPorts(AGREEMENT_CORE.w, AGREEMENT_CORE.h, AGREEMENT_CORE.inputs, coreX, CORE_Y, 0).sort((a, b) => (a.dir === "bottom" ? 0 : 1) - (b.dir === "bottom" ? 0 : 1));
   for (let i = 0, sx = 4; i < topSections; i++, sx += DEPOT_BUS_SECTION.w) {
     for (const ox of [sx, sx + 3]) {
+      if (ox + DEPOT_UNLOADER.w > grid.w) continue;
       const pf = { facility: DEPOT_UNLOADER, x: ox, y: 4, rotation: 0 };
       const port = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, ox, 4, 0)[0];
       sources.push({ kind: "unloader", port, item: null, remaining: BELT_RATE2, unloader: pf, used: false });
@@ -4981,6 +4983,1359 @@ function* buildGoalLayoutWithFallbackSteps(plan, hubPatternId) {
   return bestIncomplete ?? (yield* buildGoalLayoutSteps(plan, { hubPattern: hubPatternId }));
 }
 
+// src/manual.ts
+var ALL_FACILITIES = [...MACHINES, ...CONVEYORS, ...POWER_LINES, ...WAREHOUSES];
+var facilityById = new Map(ALL_FACILITIES.map((f) => [f.id, f]));
+function getFacilityById(id) {
+  return facilityById.get(id);
+}
+var machineIds = new Set(MACHINES.map((m) => m.id));
+var conveyorIds = new Set(CONVEYORS.map((c) => c.id));
+var powerIds = new Set(POWER_LINES.map((p) => p.id));
+function isMachineFacility(f) {
+  return machineIds.has(f.id);
+}
+function isConveyorFacility(f) {
+  return conveyorIds.has(f.id);
+}
+function isPowerFacility(f) {
+  return powerIds.has(f.id);
+}
+function facilityRect(pf) {
+  const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+  return { x: pf.x, y: pf.y, w, h };
+}
+function rectsOverlap(a, b) {
+  return a.x <= b.x + b.w - 1 && b.x <= a.x + a.w - 1 && a.y <= b.y + b.h - 1 && b.y <= a.y + a.h - 1;
+}
+function canPlace(placements, facility, x, y, rotation, ignoreIndex = -1) {
+  if (x < 0 || y < 0) return false;
+  const rect = { x, y, ...getRotatedDimensions(facility.w, facility.h, rotation) };
+  for (let i = 0; i < placements.length; i++) {
+    if (i === ignoreIndex) continue;
+    const pf = placements[i];
+    if (pf.facility.id === "Agreement Core" && facility.id === "Agreement Core") return false;
+    if (rectsOverlap(rect, facilityRect(pf))) return false;
+  }
+  return true;
+}
+function findOverlaps(placements) {
+  const pairs = [];
+  for (let i = 0; i < placements.length; i++) {
+    for (let j = i + 1; j < placements.length; j++) {
+      if (rectsOverlap(facilityRect(placements[i]), facilityRect(placements[j]))) {
+        pairs.push({ a: i, b: j });
+      }
+    }
+  }
+  return pairs;
+}
+var BeltStroke = class _BeltStroke {
+  placements;
+  armed;
+  armedRotation;
+  armedPattern;
+  ensureHistory;
+  path = [];
+  blocked = null;
+  constructor(placements, armed, armedRotation, armedPattern, ensureHistory) {
+    this.placements = placements;
+    this.armed = armed;
+    this.armedRotation = armedRotation;
+    this.armedPattern = armedPattern;
+    this.ensureHistory = ensureHistory;
+  }
+  /** 現在の経路末端 (指がいるマス)。無ければ null */
+  get last() {
+    const tail = this.path[this.path.length - 1];
+    return tail ? { x: tail.x, y: tail.y } : null;
+  }
+  /** 経路末端の自作ベルト (選択表示用)。無ければ null */
+  get lastCreated() {
+    for (let i = this.path.length - 1; i >= 0; i--) {
+      if (this.path[i].kind === "created") return this.path[i].placement;
+    }
+    return null;
+  }
+  hitAt(x, y) {
+    for (const pf of this.placements) {
+      const r = facilityRect(pf);
+      if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return pf;
+    }
+    return null;
+  }
+  static opposite(d) {
+    return d === "top" ? "bottom" : d === "bottom" ? "top" : d === "left" ? "right" : "left";
+  }
+  static connsOf(pf) {
+    if (!("patterns" in pf.facility)) return [];
+    const pattern = pf.facility.patterns[pf.conveyorPatternIndex ?? 0] ?? pf.facility.patterns[0];
+    return pattern.map((c) => ({ from: rotateDirection(c.from, pf.rotation), to: rotateDirection(c.to, pf.rotation) }));
+  }
+  /** 単一フローの施設で from->to になる回転とパターン */
+  static orientationFor(f, from, to) {
+    if (!("patterns" in f)) return null;
+    for (const rotation of [0, 90, 180, 270]) {
+      for (let pi = 0; pi < f.patterns.length; pi++) {
+        if (f.patterns[pi].length !== 1) continue;
+        const c = f.patterns[pi][0];
+        if (rotateDirection(c.from, rotation) === from && rotateDirection(c.to, rotation) === to) {
+          return { rotation, pattern: pi };
+        }
+      }
+    }
+    return null;
+  }
+  /** 自作ベルトの向きを entry 側から travel 方向へ向ける */
+  orientCreated(cell, travel) {
+    if (cell.kind !== "created" || !cell.placement) return;
+    if (cell.placement.facility.id !== "Belt Conveyor") return;
+    const entry = cell.travel ? _BeltStroke.opposite(cell.travel) : _BeltStroke.opposite(travel);
+    const o = _BeltStroke.orientationFor(cell.placement.facility, entry, travel);
+    if (o) {
+      cell.placement.rotation = o.rotation;
+      cell.placement.conveyorPatternIndex = o.pattern;
+    }
+  }
+  /** 既存コンベアを travel 方向に通れるか。直交する直進ベルトはブリッジ化 */
+  passKind(pf, travel) {
+    const conns = _BeltStroke.connsOf(pf);
+    if (conns.some((c) => c.from === _BeltStroke.opposite(travel) && c.to === travel)) return "pass";
+    if (pf.facility.id === "Belt Conveyor" && conns.length === 1) {
+      const c = conns[0];
+      const straight = _BeltStroke.opposite(c.from) === c.to;
+      const perpendicular = (c.to === "top" || c.to === "bottom") !== (travel === "top" || travel === "bottom");
+      if (straight && perpendicular) return "bridge";
+    }
+    return null;
+  }
+  /** 既存直進ベルトを、新しい流れと交差するブリッジに変える */
+  convertToBridge(pf, travel) {
+    const bridge = CONVEYORS.find((c) => c.id === "Belt Bridge");
+    const existing = _BeltStroke.connsOf(pf)[0];
+    const vTo = existing.to === "top" || existing.to === "bottom" ? existing.to : travel;
+    const hTo = existing.to === "left" || existing.to === "right" ? existing.to : travel;
+    this.ensureHistory();
+    pf.facility = bridge;
+    pf.rotation = vTo === "top" && hTo === "right" ? 0 : vTo === "bottom" && hTo === "right" ? 90 : vTo === "bottom" && hTo === "left" ? 180 : 270;
+    pf.conveyorPatternIndex = 0;
+  }
+  /** 指を置いたマスから開始する */
+  start(x, y) {
+    const hit = this.hitAt(x, y);
+    if (hit && isConveyorFacility(hit.facility)) {
+      this.path = [{ x, y, kind: "existing", placement: hit, travel: null, snapshot: null }];
+      return;
+    }
+    if (!hit && canPlace(this.placements, this.armed, x, y, this.armedRotation)) {
+      this.ensureHistory();
+      const pf = { facility: this.armed, x, y, rotation: this.armedRotation };
+      if (isConveyorFacility(this.armed)) pf.conveyorPatternIndex = this.armedPattern;
+      this.placements.push(pf);
+      this.path = [{ x, y, kind: "created", placement: pf, travel: null, snapshot: null }];
+      return;
+    }
+    this.path = [{ x, y, kind: "anchor", placement: null, travel: null, snapshot: null }];
+  }
+  /** 指のマスまで経路を伸ばす/引き返す */
+  moveTo(x, y) {
+    let guard = 0;
+    while (this.path.length > 0 && guard++ < 1e3) {
+      const tail = this.path[this.path.length - 1];
+      if (tail.x === x && tail.y === y) {
+        this.blocked = null;
+        return;
+      }
+      const stepX = Math.sign(x - tail.x);
+      const nx = tail.x !== x ? tail.x + stepX : tail.x;
+      const ny = tail.x !== x ? tail.y : tail.y + Math.sign(y - tail.y);
+      if (!this.step(nx, ny)) return;
+    }
+  }
+  /** 隣のマスへ1歩。進めなければ false (そこで止まる) */
+  step(nx, ny) {
+    const tail = this.path[this.path.length - 1];
+    const travel = nx > tail.x ? "right" : nx < tail.x ? "left" : ny > tail.y ? "bottom" : "top";
+    const prev = this.path[this.path.length - 2];
+    if (prev && prev.x === nx && prev.y === ny) {
+      this.popTail();
+      this.blocked = null;
+      return true;
+    }
+    if (this.path.some((c) => c.x === nx && c.y === ny)) {
+      this.orientCreated(tail, travel);
+      this.blocked = { x: nx, y: ny };
+      return false;
+    }
+    if ((tail.kind === "existing" || tail.kind === "bridge") && tail.travel && travel !== tail.travel && this.path.length > 1) {
+      this.blocked = { x: nx, y: ny };
+      return false;
+    }
+    if ((tail.kind === "existing" || tail.kind === "bridge") && this.path.length === 1 && tail.placement) {
+      if (tail.kind === "bridge") {
+        const conns = _BeltStroke.connsOf(tail.placement);
+        if (!conns.some((c) => c.to === travel)) {
+          this.blocked = { x: nx, y: ny };
+          return false;
+        }
+        tail.travel = travel;
+      } else {
+        const conns = _BeltStroke.connsOf(tail.placement);
+        if (!conns.some((c) => c.to === travel)) {
+          if (this.passKind(tail.placement, travel) === "bridge") {
+            const snapshot = {
+              facility: tail.placement.facility,
+              rotation: tail.placement.rotation,
+              conveyorPatternIndex: tail.placement.conveyorPatternIndex ?? 0
+            };
+            this.convertToBridge(tail.placement, travel);
+            tail.kind = "bridge";
+            tail.snapshot = snapshot;
+          } else {
+            this.blocked = { x: nx, y: ny };
+            return false;
+          }
+        }
+        tail.travel = travel;
+      }
+    }
+    const hit = this.hitAt(nx, ny);
+    if (!hit && canPlace(this.placements, this.armed, nx, ny, this.armedRotation)) {
+      this.ensureHistory();
+      this.orientCreated(tail, travel);
+      const pf = { facility: this.armed, x: nx, y: ny, rotation: this.armedRotation };
+      if (isConveyorFacility(this.armed)) pf.conveyorPatternIndex = this.armedPattern;
+      if (this.armed.id === "Belt Conveyor") {
+        const o = _BeltStroke.orientationFor(this.armed, _BeltStroke.opposite(travel), travel);
+        if (o) {
+          pf.rotation = o.rotation;
+          pf.conveyorPatternIndex = o.pattern;
+        }
+      }
+      this.placements.push(pf);
+      this.path.push({ x: nx, y: ny, kind: "created", placement: pf, travel, snapshot: null });
+      this.blocked = null;
+      return true;
+    }
+    if (hit && isConveyorFacility(hit.facility)) {
+      const kind = this.passKind(hit, travel);
+      if (kind === "pass") {
+        this.orientCreated(tail, travel);
+        this.path.push({ x: nx, y: ny, kind: "existing", placement: hit, travel, snapshot: null });
+        this.blocked = null;
+        return true;
+      }
+      if (kind === "bridge") {
+        const snapshot = {
+          facility: hit.facility,
+          rotation: hit.rotation,
+          conveyorPatternIndex: hit.conveyorPatternIndex ?? 0
+        };
+        this.orientCreated(tail, travel);
+        this.convertToBridge(hit, travel);
+        this.path.push({ x: nx, y: ny, kind: "bridge", placement: hit, travel, snapshot });
+        this.blocked = null;
+        return true;
+      }
+    }
+    this.orientCreated(tail, travel);
+    this.blocked = { x: nx, y: ny };
+    return false;
+  }
+  /** 経路末端を回収する (自作は消し、ブリッジ化は元に戻す) */
+  popTail() {
+    const tail = this.path.pop();
+    if (tail.kind === "created" && tail.placement) {
+      const idx = this.placements.indexOf(tail.placement);
+      if (idx >= 0) this.placements.splice(idx, 1);
+    } else if (tail.kind === "bridge" && tail.placement && tail.snapshot) {
+      tail.placement.facility = tail.snapshot.facility;
+      tail.placement.rotation = tail.snapshot.rotation;
+      tail.placement.conveyorPatternIndex = tail.snapshot.conveyorPatternIndex;
+    }
+    const next = this.path[this.path.length - 1];
+    if (next && next.travel) this.orientCreated(next, next.travel);
+  }
+};
+function summarizePlacements(placements) {
+  const counts = {};
+  let maxX = 0;
+  let maxY = 0;
+  let nonBeltFacilities = 0;
+  const occupied = /* @__PURE__ */ new Set();
+  for (const pf of placements) {
+    counts[pf.facility.id] = (counts[pf.facility.id] ?? 0) + 1;
+    if (pf.facility.id !== "Belt Conveyor") nonBeltFacilities++;
+    const r = facilityRect(pf);
+    maxX = Math.max(maxX, r.x + r.w);
+    maxY = Math.max(maxY, r.y + r.h);
+    for (let y = Math.max(0, r.y); y < r.y + r.h; y++) {
+      for (let x = Math.max(0, r.x); x < r.x + r.w; x++) occupied.add(y * 4096 + x);
+    }
+  }
+  const outside = /* @__PURE__ */ new Set();
+  const queue = [];
+  for (let x = 0; x < maxX; x++) for (const y of [0, maxY - 1]) queue.push([x, y]);
+  for (let y = 0; y < maxY; y++) for (const x of [0, maxX - 1]) queue.push([x, y]);
+  while (queue.length > 0) {
+    const [x, y] = queue.pop();
+    if (x < 0 || y < 0 || x >= maxX || y >= maxY) continue;
+    const k = y * 4096 + x;
+    if (outside.has(k) || occupied.has(k)) continue;
+    outside.add(k);
+    queue.push([x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]);
+  }
+  const hullArea2 = maxX * maxY - outside.size;
+  return {
+    width: maxX,
+    height: maxY,
+    area: maxX * maxY,
+    hullArea: hullArea2,
+    emptyInHull: hullArea2 - occupied.size,
+    totalFacilities: placements.length,
+    nonBeltFacilities,
+    counts
+  };
+}
+function inferHubPattern(placements) {
+  if (placements.some((pf) => pf.facility.id === "Depot Bus Port")) return "wuling-city-free";
+  return "valley-core-fixed";
+}
+function exportLayout(placements, target, checkProblems, hubPatternId) {
+  const summary = summarizePlacements(placements);
+  return {
+    version: 1,
+    target,
+    hubPattern: hubPatternId ?? inferHubPattern(placements),
+    summary: { ...summary, checkProblems },
+    placements: placements.map((pf) => {
+      const entry = {
+        facilityId: pf.facility.id,
+        x: pf.x,
+        y: pf.y,
+        rotation: pf.rotation
+      };
+      if (isConveyorFacility(pf.facility)) {
+        entry.conveyorPatternIndex = pf.conveyorPatternIndex ?? 0;
+      }
+      if (pf.recipeKey) entry.recipeKey = pf.recipeKey;
+      return entry;
+    })
+  };
+}
+var VALID_ROTATIONS = [0, 90, 180, 270];
+function importLayout(data) {
+  if (typeof data !== "object" || data === null) {
+    throw new Error("JSON\u306E\u5F62\u5F0F\u304C\u6B63\u3057\u304F\u3042\u308A\u307E\u305B\u3093\uFF08\u30AA\u30D6\u30B8\u30A7\u30AF\u30C8\u3067\u306F\u3042\u308A\u307E\u305B\u3093\uFF09\u3002");
+  }
+  const root = data;
+  if (root.version !== 1) {
+    throw new Error(`\u672A\u5BFE\u5FDC\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u3067\u3059: ${String(root.version)}`);
+  }
+  if (!Array.isArray(root.placements)) {
+    throw new Error("placements \u304C\u914D\u5217\u3067\u306F\u3042\u308A\u307E\u305B\u3093\u3002");
+  }
+  const errors = [];
+  const placements = [];
+  root.placements.forEach((raw, idx) => {
+    const label = `${idx + 1}\u4EF6\u76EE`;
+    if (typeof raw !== "object" || raw === null) {
+      errors.push(`${label}: \u30AA\u30D6\u30B8\u30A7\u30AF\u30C8\u3067\u306F\u3042\u308A\u307E\u305B\u3093\u3002`);
+      return;
+    }
+    const e = raw;
+    const facility = typeof e.facilityId === "string" ? getFacilityById(e.facilityId) : void 0;
+    if (!facility) {
+      errors.push(`${label}: \u4E0D\u660E\u306A\u65BD\u8A2DID\u3067\u3059: ${String(e.facilityId)}`);
+      return;
+    }
+    const allowNeg = facility.id === "Depot Bus Section" ? -6 : 0;
+    if (typeof e.x !== "number" || typeof e.y !== "number" || !Number.isInteger(e.x) || !Number.isInteger(e.y) || e.x < allowNeg || e.y < allowNeg) {
+      errors.push(`${label} (${facility.name}): \u5EA7\u6A19\u304C\u4E0D\u6B63\u3067\u3059\u3002`);
+      return;
+    }
+    if (typeof e.rotation !== "number" || !VALID_ROTATIONS.includes(e.rotation)) {
+      errors.push(`${label} (${facility.name}): \u56DE\u8EE2\u304C\u4E0D\u6B63\u3067\u3059\u3002`);
+      return;
+    }
+    const pf = { facility, x: e.x, y: e.y, rotation: e.rotation };
+    if (typeof e.recipeKey === "string") pf.recipeKey = e.recipeKey;
+    if (isConveyorFacility(facility) && "patterns" in facility) {
+      const pi = e.conveyorPatternIndex;
+      if (pi !== void 0) {
+        if (typeof pi !== "number" || !Number.isInteger(pi) || pi < 0 || pi >= facility.patterns.length) {
+          errors.push(`${label} (${facility.name}): \u30B3\u30F3\u30D9\u30A2\u30D1\u30BF\u30FC\u30F3\u304C\u4E0D\u6B63\u3067\u3059\u3002`);
+          return;
+        }
+        pf.conveyorPatternIndex = pi;
+      } else {
+        pf.conveyorPatternIndex = 0;
+      }
+    }
+    placements.push(pf);
+  });
+  if (errors.length > 0) {
+    throw new Error(errors.join("\n"));
+  }
+  const overlaps = findOverlaps(placements);
+  if (overlaps.length > 0) {
+    const msgs = overlaps.map(({ a, b }) => {
+      const pa = placements[a];
+      const pb = placements[b];
+      return `${pa.facility.name}\uFF08${pa.x},${pa.y}\uFF09\u3068${pb.facility.name}\uFF08${pb.x},${pb.y}\uFF09\u304C\u91CD\u306A\u3063\u3066\u3044\u307E\u3059\u3002`;
+    });
+    throw new Error(msgs.join("\n"));
+  }
+  const cores = placements.filter((pf) => pf.facility.id === "Agreement Core").length;
+  if (cores > 1) {
+    throw new Error("\u5354\u7D04\u6838\u5FC3\u304C\u8907\u6570\u542B\u307E\u308C\u3066\u3044\u307E\u3059\uFF081\u3064\u3060\u3051\u914D\u7F6E\u3067\u304D\u307E\u3059\uFF09\u3002");
+  }
+  let target = { itemId: null, ratePerMin: null };
+  if (typeof root.target === "object" && root.target !== null) {
+    const t = root.target;
+    target = {
+      itemId: typeof t.itemId === "string" ? t.itemId : null,
+      ratePerMin: typeof t.ratePerMin === "number" ? t.ratePerMin : null
+    };
+  }
+  const hubPattern2 = HUB_PATTERNS.some((pat) => pat.id === root.hubPattern) ? root.hubPattern : inferHubPattern(placements);
+  return { placements, target, hubPattern: hubPattern2 };
+}
+var EPS = 1e-9;
+var SIDE_NAMES = { top: "\u4E0A", bottom: "\u4E0B", left: "\u5DE6", right: "\u53F3" };
+var ALL_ITEM_IDS = ITEMS.map((i) => i.id);
+function emptyFlow() {
+  return { items: /* @__PURE__ */ new Map(), unknown: 0 };
+}
+function flowTotal(f) {
+  let t = f.unknown;
+  for (const v of f.items.values()) t += v;
+  return t;
+}
+function addFlow(dst, src) {
+  dst.unknown += src.unknown;
+  for (const [k, v] of src.items) dst.items.set(k, (dst.items.get(k) ?? 0) + v);
+}
+function scaledFlow(src, ratio) {
+  const out = emptyFlow();
+  out.unknown = src.unknown * ratio;
+  for (const [k, v] of src.items) out.items.set(k, v * ratio);
+  return out;
+}
+function neighborOf(port) {
+  if (port.dir === "top") return { nx: port.x, ny: port.y - 1 };
+  if (port.dir === "bottom") return { nx: port.x, ny: port.y + 1 };
+  if (port.dir === "left") return { nx: port.x - 1, ny: port.y };
+  return { nx: port.x + 1, ny: port.y };
+}
+function opposite(dir) {
+  if (dir === "top") return "bottom";
+  if (dir === "bottom") return "top";
+  if (dir === "left") return "right";
+  return "left";
+}
+var recipesByMachine = /* @__PURE__ */ new Map();
+for (const r of RECIPES) {
+  const list = recipesByMachine.get(r.machineId) ?? [];
+  list.push(r);
+  recipesByMachine.set(r.machineId, list);
+}
+function recipeKeyOf(recipe) {
+  return `${recipe.machineId}|${recipe.producedItemId}|${recipe.ingredients.map((g) => `${g.itemId}x${g.count}`).join(",")}`;
+}
+function checkIntegrity(placements, targetItemId, hubPatternId) {
+  const issues = [];
+  const push = (severity, category, message, facilities) => {
+    issues.push({ severity, category, message, facilities });
+  };
+  const label = (i) => {
+    const pf = placements[i];
+    return `${pf.facility.name}\uFF08${pf.x},${pf.y}\uFF09`;
+  };
+  for (const { a, b } of findOverlaps(placements)) {
+    push("error", "occupancy", `${label(a)} \u3068 ${label(b)} \u304C\u91CD\u306A\u3063\u3066\u3044\u307E\u3059\u3002`, [a, b]);
+  }
+  const map = new FactoryMap();
+  for (const pf of placements) map.addFacility(pf);
+  const cellIndex = /* @__PURE__ */ new Map();
+  placements.forEach((pf, i) => {
+    const r = facilityRect(pf);
+    for (let dy = 0; dy < r.h; dy++) {
+      for (let dx = 0; dx < r.w; dx++) {
+        const k = `${r.x + dx},${r.y + dy}`;
+        if (!cellIndex.has(k)) cellIndex.set(k, i);
+      }
+    }
+  });
+  const getInPorts = (i) => map.getInputs(placements[i]);
+  const getOutPorts = (i) => map.getOutputs(placements[i]);
+  const links = [];
+  const connectedInputs = /* @__PURE__ */ new Map();
+  const connectedOutputs = /* @__PURE__ */ new Map();
+  const { activeHubs } = hubNetworkState(placements, hubPatternId ?? inferHubPattern(placements));
+  const attachInfo = placements.map((_, i) => depotAttachState(map, placements, i, activeHubs));
+  const directAdjacencies = [];
+  const directPairKeys = /* @__PURE__ */ new Set();
+  placements.forEach((pf, i) => {
+    for (const out of getOutPorts(i)) {
+      const { nx, ny } = neighborOf(out);
+      const j = cellIndex.get(`${nx},${ny}`);
+      if (j === void 0 || j === i) continue;
+      const inp = getInPorts(j).find((p) => p.x === nx && p.y === ny && p.dir === opposite(out.dir));
+      if (!inp) continue;
+      if (!isConveyorFacility(pf.facility) && !isConveyorFacility(placements[j].facility)) {
+        const pairKey = `${i}->${j}`;
+        if (!directPairKeys.has(pairKey)) {
+          directPairKeys.add(pairKey);
+          directAdjacencies.push({ from: i, to: j, dir: out.dir });
+        }
+        continue;
+      }
+      const linkIdx = links.length;
+      links.push({ from: i, fromPort: out, to: j, toPort: inp });
+      if (!connectedOutputs.has(i)) connectedOutputs.set(i, /* @__PURE__ */ new Set());
+      connectedOutputs.get(i).add(linkIdx);
+      if (!connectedInputs.has(j)) connectedInputs.set(j, /* @__PURE__ */ new Set());
+      connectedInputs.get(j).add(linkIdx);
+    }
+  });
+  for (const d of directAdjacencies) {
+    push(
+      "error",
+      "connection",
+      `${label(d.from)}: ${SIDE_NAMES[d.dir]}\u5074\u306E\u30DD\u30FC\u30C8\u304C ${label(d.to)} \u3068\u76F4\u63A5\u5411\u304B\u3044\u5408\u3063\u3066\u3044\u307E\u3059\u3002\u65BD\u8A2D\u540C\u58EB\u306F\u76F4\u63A5\u63A5\u7D9A\u3067\u304D\u306A\u3044\u305F\u3081\u3001\u9593\u306B\u30D9\u30EB\u30C8\u30B3\u30F3\u30D9\u30A2\u30921\u30DE\u30B9\u4EE5\u4E0A\u631F\u3093\u3067\u304F\u3060\u3055\u3044\uFF08\u3053\u306E\u96A3\u63A5\u306F\u63A5\u7D9A\u3068\u3057\u3066\u6271\u308F\u308C\u307E\u305B\u3093\uFF09\u3002`,
+      [d.from, d.to]
+    );
+  }
+  placements.forEach((pf, i) => {
+    if (pf.facility.id !== "Depot Unloader" && pf.facility.id !== "Depot Loader") return;
+    const attach = attachInfo[i];
+    if (attach?.status === "attached") return;
+    if (attach?.status === "inactive-hub") {
+      push(
+        "error",
+        "connection",
+        `${label(i)}: \u4ED8\u7740\u5148\u306E\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u304C\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u57FA\u790E\u306B\u63A5\u7D9A\u3055\u308C\u3066\u3044\u306A\u3044\u305F\u3081\u6A5F\u80FD\u3057\u3066\u3044\u307E\u305B\u3093\u3002\u30CF\u30D6\u90E8\u54C1\u3092\u57FA\u790E\u307E\u305F\u306F\u7A3C\u50CD\u4E2D\u306E\u30CF\u30D6\u90E8\u54C1\u306B\u63A5\u7D9A\u3057\u3066\u304F\u3060\u3055\u3044\u3002`,
+        [i]
+      );
+    } else {
+      push(
+        "error",
+        "connection",
+        `${label(i)}: \u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u306B\u4ED8\u7740\u3057\u3066\u3044\u307E\u305B\u3093\u3002\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u57FA\u790E\u307E\u305F\u306F\u7A3C\u50CD\u4E2D\u306E\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u90E8\u54C1\u306B\u3001\u30DD\u30FC\u30C8\u3068\u53CD\u5BFE\u5074\u306E\u80CC\u9762\u3092\u63A5\u3057\u3066\u8A2D\u7F6E\u3057\u3066\u304F\u3060\u3055\u3044\uFF08\u5354\u7D04\u6838\u5FC3\u306B\u4ED8\u3051\u308B\u8A2D\u5099\u3067\u306F\u3042\u308A\u307E\u305B\u3093\uFF09\u3002`,
+        [i]
+      );
+    }
+  });
+  placements.forEach((pf, i) => {
+    if (pf.facility.id !== "Depot Bus Section") return;
+    if (activeHubs.has(i)) return;
+    push(
+      "error",
+      "connection",
+      `${label(i)}: \u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u57FA\u790E\u306B\u63A5\u7D9A\u3055\u308C\u3066\u3044\u306A\u3044\u305F\u3081\u6A5F\u80FD\u3057\u3066\u3044\u307E\u305B\u3093\u3002\u57FA\u790E\u307E\u305F\u306F\u7A3C\u50CD\u4E2D\u306E\u30CF\u30D6\u90E8\u54C1\u306B\u63A5\u3057\u3066\u8A2D\u7F6E\u3057\u3066\u304F\u3060\u3055\u3044\u3002`,
+      [i]
+    );
+  });
+  {
+    const pat = hubPattern(hubPatternId ?? inferHubPattern(placements));
+    const cores = placements.filter((pf) => pf.facility.id === "Agreement Core").length;
+    if (cores > 1) push("error", "occupancy", `\u5354\u7D04\u6838\u5FC3\u306F1\u30A8\u30EA\u30A2\u306B1\u3064\u3060\u3051\u8A2D\u7F6E\u3055\u308C\u307E\u3059\uFF08\u73FE\u5728${cores}\u500B\uFF09\u3002`, []);
+    const sections = placements.filter((pf) => pf.facility.id === "Depot Bus Section");
+    const bases = placements.filter((pf) => pf.facility.id === "Depot Bus Port");
+    if (pat.placement === "fixed-perimeter") {
+      if (bases.length > 0) push("error", "occupancy", `${pat.name}\u3067\u306F\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u57FA\u790E\u306F\u5B58\u5728\u3057\u307E\u305B\u3093\uFF08\u56FA\u5B9A\u90E8\u54C1\u304C\u65E2\u8A2D\u3067\u3059\uFF09\u3002`, []);
+      const usesHub = sections.length > 0 || placements.some((pf) => pf.facility.id === "Depot Unloader" || pf.facility.id === "Depot Loader");
+      if (usesHub && placements.length > 0) {
+        let maxX = 0;
+        let maxY = 0;
+        for (const pf of placements) {
+          const r = facilityRect(pf);
+          maxX = Math.max(maxX, r.x + r.w);
+          maxY = Math.max(maxY, r.y + r.h);
+        }
+        const out = 4 - pat.insideDepth;
+        const topCover = new Array(maxX).fill(false);
+        const leftCover = new Array(maxY).fill(false);
+        for (let y = 0; y < Math.min(pat.insideDepth, maxY); y++) leftCover[y] = true;
+        for (const pf of sections) {
+          if (pf.rotation === 0 && pf.y === -out && pat.edges.includes("top")) {
+            for (let x = Math.max(pf.x, 0); x < Math.min(pf.x + 8, maxX); x++) topCover[x] = true;
+          } else if (pf.rotation === 90 && pf.x === -out && pat.edges.includes("left")) {
+            for (let y = Math.max(pf.y, 0); y < Math.min(pf.y + 8, maxY); y++) leftCover[y] = true;
+          } else {
+            push("error", "occupancy", `${label(placements.indexOf(pf))}: \u56FA\u5B9A\u30CF\u30D6\u90E8\u54C1\u306F${pat.shape}\u306B\u534A\u5206\u304C\u7BC4\u56F2\u5916\u306E\u5F62\u3067\u65E2\u8A2D\u3067\u3059\uFF08\u79FB\u52D5\u30FB\u8FFD\u52A0\u306F\u3067\u304D\u307E\u305B\u3093\uFF09\u3002`, [placements.indexOf(pf)]);
+          }
+        }
+        if (pat.edges.includes("top") && topCover.some((c) => !c)) push("error", "occupancy", "\u56FA\u5B9A\u30CF\u30D6\u306E\u4E0A\u8FBA\u306B\u6B20\u3051\u304C\u3042\u308A\u307E\u3059\uFF08\u5E38\u8A2D\u3067\u7AEF\u304B\u3089\u7AEF\u307E\u3067\u8A2D\u7F6E\u3055\u308C\u3066\u3044\u307E\u3059\uFF09\u3002", []);
+        if (pat.edges.includes("left") && leftCover.some((c) => !c)) push("error", "occupancy", "\u56FA\u5B9A\u30CF\u30D6\u306E\u5DE6\u8FBA\u306B\u6B20\u3051\u304C\u3042\u308A\u307E\u3059\uFF08\u5E38\u8A2D\u3067\u7AEF\u304B\u3089\u7AEF\u307E\u3067\u8A2D\u7F6E\u3055\u308C\u3066\u3044\u307E\u3059\uFF09\u3002", []);
+      }
+    } else {
+      if (sections.length > 0 && bases.length === 0) push("error", "connection", `${pat.name}\u3067\u306F\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u57FA\u790E\u304C\u8D77\u70B9\u3068\u3057\u3066\u5FC5\u8981\u3067\u3059\u3002`, []);
+      if (pat.sectionLimit !== null && sections.length > pat.sectionLimit) push("error", "occupancy", `\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u90E8\u54C1\u304C${pat.name}\u306E\u4E0A\u9650${pat.sectionLimit}\u500B\u3092\u8D85\u3048\u3066\u3044\u307E\u3059\uFF08${sections.length}\u500B\uFF09\u3002`, []);
+    }
+  }
+  const inLinksOf = (i) => [...connectedInputs.get(i) ?? []];
+  const outLinksOf = (i) => [...connectedOutputs.get(i) ?? []];
+  const machineIdxs = placements.map((pf, i) => isMachineFacility(pf.facility) ? i : -1).filter((i) => i >= 0);
+  const isSourceFacility = (i) => placements[i].facility.id === "Agreement Core" || placements[i].facility.id === "Depot Unloader" && attachInfo[i]?.status === "attached";
+  const isSinkFacility = (i) => placements[i].facility.id === "Agreement Core" || placements[i].facility.id === "Depot Loader" && attachInfo[i]?.status === "attached";
+  placements.forEach((pf, i) => {
+    const f = pf.facility;
+    if (isPowerFacility(f)) return;
+    if (isConveyorFacility(f)) {
+      if (inLinksOf(i).length === 0 && outLinksOf(i).length === 0) {
+        push("warning", "connection", `${label(i)}: \u3069\u3053\u306B\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002`, [i]);
+      }
+      return;
+    }
+    const hasInputs = "inputs" in f && f.inputs.length > 0;
+    const hasOutputs = "outputs" in f && f.outputs.length > 0;
+    if (isMachineFacility(f) || f.id === "Protocol Stash") {
+      if (hasInputs && inLinksOf(i).length === 0) {
+        push("error", "connection", `${label(i)}: \u5165\u529B\u304C1\u3064\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002`, [i]);
+      }
+      if (f.id !== "Protocol Stash" && hasOutputs && outLinksOf(i).length === 0) {
+        push("error", "connection", `${label(i)}: \u51FA\u529B\u304C1\u3064\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002`, [i]);
+      }
+    }
+    if (f.id === "Depot Loader" && inLinksOf(i).length === 0) {
+      push("warning", "connection", `${label(i)}: \u4F55\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002`, [i]);
+    }
+    if (f.id === "Depot Unloader" && outLinksOf(i).length === 0) {
+      push("warning", "connection", `${label(i)}: \u4F55\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002`, [i]);
+    }
+    const checkFacing = (ports, isInput) => {
+      const samePort = (a, b) => a.x === b.x && a.y === b.y && a.dir === b.dir;
+      for (const port of ports) {
+        const linked = isInput ? inLinksOf(i).some((li) => samePort(links[li].toPort, port)) : outLinksOf(i).some((li) => samePort(links[li].fromPort, port));
+        if (linked) continue;
+        const { nx, ny } = neighborOf(port);
+        const j = cellIndex.get(`${nx},${ny}`);
+        if (j === void 0 || j === i) continue;
+        const neighborPorts = [...map.getInputs(placements[j]), ...map.getOutputs(placements[j])];
+        const facing = neighborPorts.some((p) => p.x === nx && p.y === ny && p.dir === opposite(port.dir));
+        if (facing) {
+          push(
+            "error",
+            "connection",
+            `${label(i)}: ${SIDE_NAMES[port.dir]}\u5074\u306E\u30DD\u30FC\u30C8\u304C ${label(j)} \u3068\u5411\u304B\u3044\u5408\u3063\u3066\u3044\u307E\u3059\u304C\u63A5\u7D9A\u3067\u304D\u3066\u3044\u307E\u305B\u3093\uFF08\u5165\u529B\u540C\u58EB\u30FB\u51FA\u529B\u540C\u58EB\u306E\u5411\u304B\u3044\u5408\u3044\u3001\u307E\u305F\u306F\u5411\u304D\u306E\u4E0D\u4E00\u81F4\uFF09\u3002`,
+            [i, j]
+          );
+        }
+      }
+    };
+    checkFacing(map.getInputs(pf), true);
+    checkFacing(map.getOutputs(pf), false);
+  });
+  const pairedOutLinks = (i, inLink) => {
+    const pf = placements[i];
+    const f = pf.facility;
+    if (isConveyorFacility(f) && "patterns" in f) {
+      const pattern = f.patterns[pf.conveyorPatternIndex ?? 0] ?? f.patterns[0];
+      if (!pattern) return [];
+      const outs = [];
+      for (const c of pattern) {
+        if (rotateDirection(c.from, pf.rotation) !== inLink.toPort.dir) continue;
+        const to = rotateDirection(c.to, pf.rotation);
+        for (const li of outLinksOf(i)) {
+          if (links[li].fromPort.dir === to) outs.push(li);
+        }
+      }
+      return outs;
+    }
+    return outLinksOf(i);
+  };
+  const downstreamOf = (start) => {
+    const consumers = /* @__PURE__ */ new Set();
+    let sinkReached = false;
+    const visitedLinks = /* @__PURE__ */ new Set();
+    const queue = [...outLinksOf(start)];
+    while (queue.length > 0) {
+      const li = queue.shift();
+      if (visitedLinks.has(li)) continue;
+      visitedLinks.add(li);
+      const nxt = links[li].to;
+      if (isMachineFacility(placements[nxt].facility)) {
+        consumers.add(nxt);
+      } else if (placements[nxt].facility.id === "Protocol Stash" || isSinkFacility(nxt)) {
+        sinkReached = true;
+      } else if (isConveyorFacility(placements[nxt].facility)) {
+        for (const nli of pairedOutLinks(nxt, links[li])) queue.push(nli);
+      }
+    }
+    return { consumers, sinkReached };
+  };
+  const downstream = /* @__PURE__ */ new Map();
+  for (const m of machineIdxs) downstream.set(m, downstreamOf(m));
+  const viable = /* @__PURE__ */ new Map();
+  for (const m of machineIdxs) {
+    let candidates = recipesByMachine.get(placements[m].facility.id) ?? [];
+    const knownKey = placements[m].recipeKey;
+    if (knownKey) {
+      const known = candidates.filter((r) => recipeKeyOf(r) === knownKey);
+      if (known.length > 0) candidates = known;
+    }
+    if (targetItemId && downstream.get(m)?.sinkReached) {
+      const forTarget = candidates.filter((r) => r.producedItemId === targetItemId);
+      if (forTarget.length > 0) candidates = forTarget;
+    }
+    viable.set(m, [...candidates]);
+  }
+  const computeLinkPossible = () => {
+    const possible = links.map(() => /* @__PURE__ */ new Set());
+    for (let iter = 0; iter < placements.length + links.length + 5; iter++) {
+      let changed = false;
+      const setLink = (li, items) => {
+        for (const item of items) {
+          if (!possible[li].has(item)) {
+            possible[li].add(item);
+            changed = true;
+          }
+        }
+      };
+      placements.forEach((pf, i) => {
+        const f = pf.facility;
+        const outLinks = outLinksOf(i);
+        if (isSourceFacility(i)) {
+          for (const li of outLinks) setLink(li, ALL_ITEM_IDS);
+          return;
+        }
+        if (isMachineFacility(f)) {
+          const products = new Set((viable.get(i) ?? []).map((r) => r.producedItemId));
+          for (const li of outLinks) setLink(li, products);
+          return;
+        }
+        if (f.id === "Protocol Stash") {
+          const union = /* @__PURE__ */ new Set();
+          for (const li of inLinksOf(i)) for (const item of possible[li]) union.add(item);
+          for (const li of outLinks) setLink(li, union);
+          return;
+        }
+        if (isConveyorFacility(f) && "patterns" in f) {
+          const pattern = f.patterns[pf.conveyorPatternIndex ?? 0] ?? f.patterns[0];
+          const conns = pattern.map((c) => ({ from: rotateDirection(c.from, pf.rotation), to: rotateDirection(c.to, pf.rotation) }));
+          if (f.id === "Splitter" || f.id === "Converger") {
+            const union = /* @__PURE__ */ new Set();
+            for (const li of inLinksOf(i)) for (const item of possible[li]) union.add(item);
+            for (const li of outLinks) setLink(li, union);
+          } else {
+            for (const c of conns) {
+              const inflow = /* @__PURE__ */ new Set();
+              for (const li of inLinksOf(i)) {
+                if (links[li].toPort.dir === c.from) for (const item of possible[li]) inflow.add(item);
+              }
+              for (const li of outLinks) {
+                if (links[li].fromPort.dir === c.to) setLink(li, inflow);
+              }
+            }
+          }
+        }
+      });
+      if (!changed) break;
+    }
+    return possible;
+  };
+  let linkPossible = computeLinkPossible();
+  for (let round = 0; round < 20; round++) {
+    let pruned = false;
+    for (const m of machineIdxs) {
+      const current = viable.get(m) ?? [];
+      if (current.length === 0) continue;
+      const inLinks = inLinksOf(m);
+      if (inLinks.length === 0) continue;
+      const usableInLinks = inLinks.filter((li) => linkPossible[li].size > 0);
+      const { consumers, sinkReached } = downstream.get(m);
+      const consumerIngredients = /* @__PURE__ */ new Set();
+      for (const c of consumers) {
+        const consumerRecipes = (viable.get(c) ?? []).length > 0 ? viable.get(c) : recipesByMachine.get(placements[c].facility.id) ?? [];
+        for (const r of consumerRecipes) for (const g of r.ingredients) consumerIngredients.add(g.itemId);
+      }
+      const next = current.filter((r) => {
+        if (usableInLinks.length > 0) {
+          for (const g of r.ingredients) {
+            if (!usableInLinks.some((li) => linkPossible[li].has(g.itemId))) return false;
+          }
+          for (const li of usableInLinks) {
+            if (!r.ingredients.some((g) => linkPossible[li].has(g.itemId))) return false;
+          }
+        }
+        if (consumers.size > 0 && !sinkReached) {
+          if (!consumerIngredients.has(r.producedItemId)) return false;
+        }
+        return true;
+      });
+      if (next.length !== current.length) {
+        viable.set(m, next);
+        pruned = true;
+      }
+    }
+    linkPossible = computeLinkPossible();
+    if (!pruned) break;
+  }
+  const linkFlows = links.map(() => emptyFlow());
+  const machineStates = /* @__PURE__ */ new Map();
+  const chosenRecipe = (m) => {
+    const v = viable.get(m) ?? [];
+    if (v.length === 1) return v[0];
+    if (v.length > 1 && v.every((r) => r.producedItemId === v[0].producedItemId)) return v[0];
+    return null;
+  };
+  const computeOutflows = (i) => {
+    const result = /* @__PURE__ */ new Map();
+    const pf = placements[i];
+    const f = pf.facility;
+    const inLinks = inLinksOf(i);
+    const outLinks = outLinksOf(i);
+    const setOut = (linkIdx, flow) => {
+      const cur = result.get(linkIdx) ?? emptyFlow();
+      addFlow(cur, flow);
+      result.set(linkIdx, cur);
+    };
+    if (isConveyorFacility(f) && "patterns" in f) {
+      const pattern = f.patterns[pf.conveyorPatternIndex ?? 0] ?? f.patterns[0];
+      const conns = pattern.map((c) => ({ from: rotateDirection(c.from, pf.rotation), to: rotateDirection(c.to, pf.rotation) }));
+      if (f.id === "Splitter") {
+        const inflow = emptyFlow();
+        for (const li of inLinks) addFlow(inflow, linkFlows[li]);
+        const targets = conns.map((c) => outLinks.find((li) => links[li].fromPort.dir === c.to)).filter((v) => v !== void 0);
+        const uniqueTargets = [...new Set(targets)];
+        if (uniqueTargets.length > 0) {
+          for (const li of uniqueTargets) setOut(li, scaledFlow(inflow, 1 / uniqueTargets.length));
+        }
+      } else if (f.id === "Converger") {
+        const inflow = emptyFlow();
+        for (const li of inLinks) addFlow(inflow, linkFlows[li]);
+        for (const li of outLinks) setOut(li, inflow);
+      } else {
+        for (const c of conns) {
+          const inflow = emptyFlow();
+          for (const li of inLinks) {
+            if (links[li].toPort.dir === c.from) addFlow(inflow, linkFlows[li]);
+          }
+          for (const li of outLinks) {
+            if (links[li].fromPort.dir === c.to) setOut(li, inflow);
+          }
+        }
+      }
+      return result;
+    }
+    if (isSourceFacility(i)) {
+      for (const li of outLinks) {
+        const flow = emptyFlow();
+        flow.unknown = BELT_RATE;
+        setOut(li, flow);
+      }
+      return result;
+    }
+    if (f.id === "Protocol Stash") {
+      if (outLinks.length > 0) {
+        const inflow = emptyFlow();
+        for (const li of inLinks) addFlow(inflow, linkFlows[li]);
+        for (const li of outLinks) setOut(li, scaledFlow(inflow, 1 / outLinks.length));
+      }
+      return result;
+    }
+    if (isMachineFacility(f)) {
+      const inflow = emptyFlow();
+      for (const li of inLinks) addFlow(inflow, linkFlows[li]);
+      const recipe = chosenRecipe(i);
+      let state;
+      if (recipe) {
+        const maxCycles = 1 / recipe.processingTime;
+        let cycles = maxCycles;
+        let unknownLeft = inflow.unknown;
+        for (const g of recipe.ingredients) {
+          const known = inflow.items.get(g.itemId) ?? 0;
+          const avail = known + unknownLeft;
+          cycles = Math.min(cycles, avail / g.count);
+          unknownLeft = Math.max(0, unknownLeft - Math.max(0, cycles * g.count - known));
+        }
+        if (!Number.isFinite(cycles) || cycles < 0) cycles = 0;
+        const outRate = cycles * recipe.producedCount;
+        state = { recipe, cycles, outRate };
+        if (outLinks.length > 0 && outRate > 0) {
+          for (const li of outLinks) {
+            const flow = emptyFlow();
+            flow.items.set(recipe.producedItemId, outRate / outLinks.length);
+            setOut(li, flow);
+          }
+        }
+      } else {
+        state = { recipe: null, cycles: 0, outRate: 0 };
+        const total = flowTotal(inflow);
+        if (outLinks.length > 0 && total > 0) {
+          for (const li of outLinks) {
+            const flow = emptyFlow();
+            flow.unknown = Math.min(BELT_RATE, total) / outLinks.length;
+            setOut(li, flow);
+          }
+        }
+      }
+      machineStates.set(i, state);
+      return result;
+    }
+    return result;
+  };
+  for (let iter = 0; iter < 100; iter++) {
+    let maxDelta = 0;
+    const next = links.map(() => emptyFlow());
+    placements.forEach((_, i) => {
+      for (const [li, flow] of computeOutflows(i)) {
+        addFlow(next[li], flow);
+      }
+    });
+    for (let li = 0; li < links.length; li++) {
+      maxDelta = Math.max(maxDelta, Math.abs(flowTotal(next[li]) - flowTotal(linkFlows[li])));
+      linkFlows[li] = next[li];
+    }
+    if (maxDelta < 1e-9) break;
+  }
+  for (const m of machineIdxs) {
+    const f = placements[m].facility;
+    if (inLinksOf(m).length === 0) continue;
+    const candidates = recipesByMachine.get(f.id) ?? [];
+    if (candidates.length === 0) {
+      push("warning", "material", `${label(m)}: \u30EC\u30B7\u30D4\u30C7\u30FC\u30BF\u304C\u306A\u3044\u305F\u3081\u7D20\u6750\u306E\u6574\u5408\u6027\u3092\u691C\u8A3C\u3067\u304D\u307E\u305B\u3093\u3002`, [m]);
+      continue;
+    }
+    const v = viable.get(m) ?? [];
+    const inLinks = inLinksOf(m);
+    const delivered = /* @__PURE__ */ new Set();
+    for (const li of inLinks) for (const item of linkPossible[li]) delivered.add(item);
+    if (v.length === 0) {
+      const itemsText = delivered.size > 0 && delivered.size < ALL_ITEM_IDS.length ? `\uFF08\u5C4A\u3044\u3066\u3044\u308B\u7D20\u6750: ${[...delivered].map((k) => itemName(k)).join("\u30FB")}\uFF09` : "";
+      push("error", "material", `${label(m)}: \u5C4A\u3044\u3066\u3044\u308B\u7D20\u6750\u306B\u5BFE\u5FDC\u3059\u308B\u30EC\u30B7\u30D4\u304C\u3042\u308A\u307E\u305B\u3093${itemsText}\u3002`, [m]);
+      continue;
+    }
+    if (v.length === 1) {
+      const recipe = v[0];
+      for (const g of recipe.ingredients) {
+        const suppliable = inLinks.some((li) => linkPossible[li].size === 0 || linkPossible[li].has(g.itemId));
+        if (!suppliable) {
+          push("error", "material", `${label(m)}: \u7D20\u6750\u300C${itemName(g.itemId)}\u300D\u304C\u5C4A\u3044\u3066\u3044\u307E\u305B\u3093\u3002`, [m]);
+        }
+      }
+    } else {
+      const products = new Set(v.map((r) => r.producedItemId));
+      if (products.size > 1) {
+        push("warning", "material", `${label(m)}: \u63A5\u7D9A\u95A2\u4FC2\u304B\u3089\u306F\u30EC\u30B7\u30D4\u30921\u3064\u306B\u7279\u5B9A\u3067\u304D\u307E\u305B\u3093\uFF08\u5019\u88DC: ${[...products].map((p) => itemName(p)).join("\u30FB")}\uFF09\u3002`, [m]);
+      }
+    }
+  }
+  links.forEach((link, li) => {
+    const kinds = [...linkFlows[li].items.entries()].filter(([, v]) => v > EPS).map(([k]) => k);
+    if (kinds.length >= 2) {
+      push(
+        "error",
+        "material",
+        `${label(link.from)} \u2192 ${label(link.to)} \u306E\u30E9\u30A4\u30F3\u3067\u7D20\u6750\u304C\u6DF7\u3056\u3063\u3066\u3044\u307E\u3059\uFF08${kinds.map((k) => itemName(k)).join("\u30FB")}\uFF09\u3002`,
+        [link.from, link.to]
+      );
+    }
+  });
+  placements.forEach((pf, i) => {
+    if (pf.facility.id !== "Converger") return;
+    const kinds = /* @__PURE__ */ new Set();
+    let fastInputs = 0;
+    for (const li of inLinksOf(i)) {
+      for (const [item, rate] of linkFlows[li].items) {
+        if (rate > EPS) kinds.add(item);
+      }
+      if (flowTotal(linkFlows[li]) >= BELT_RATE - 1e-9) fastInputs++;
+    }
+    if (kinds.size >= 2) {
+      push("error", "material", `${label(i)}: \u5408\u6D41\u5668\u3067\u7570\u306A\u308B\u7D20\u6750\uFF08${[...kinds].map((k) => itemName(k)).join("\u30FB")}\uFF09\u304C\u5408\u6D41\u3057\u3066\u3044\u307E\u3059\u3002`, [i]);
+    }
+    if (fastInputs >= 2) {
+      push("error", "flow", `${label(i)}: \u901F\u3044\u6D41\u308C\uFF080.5\u500B/s\uFF09\u540C\u58EB\u304C\u5408\u6D41\u5668\u3067\u5408\u6D41\u3057\u3066\u3044\u307E\u3059\u3002`, [i]);
+    }
+  });
+  links.forEach((link, li) => {
+    const total = flowTotal(linkFlows[li]);
+    if (total > BELT_RATE + 1e-9) {
+      push(
+        "error",
+        "flow",
+        `${label(link.from)} \u2192 ${label(link.to)} \u306E\u6D41\u91CF\u304C ${Math.round(total * 100) / 100}\u500B/s \u3067\u4E0A\u96500.5\u500B/s\u3092\u8D85\u3048\u3066\u3044\u307E\u3059\u3002`,
+        [link.from, link.to]
+      );
+    }
+  });
+  placements.forEach((pf, i) => {
+    if (!isConveyorFacility(pf.facility) || pf.facility.id === "Splitter") return;
+    if (inLinksOf(i).length === 0 || outLinksOf(i).length > 0) return;
+    const inflow = emptyFlow();
+    for (const li of inLinksOf(i)) addFlow(inflow, linkFlows[li]);
+    if (flowTotal(inflow) > EPS) {
+      push("warning", "flow", `${label(i)}: \u30D9\u30EB\u30C8\u306E\u5148\u304C\u3069\u3053\u306B\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\uFF08\u6D41\u308C\u304C\u884C\u304D\u6B62\u307E\u308A\u3067\u3059\uFF09\u3002`, [i]);
+    }
+  });
+  const powerFacilities = placements.map((pf, i) => ({ pf, i })).filter(({ pf }) => isPowerFacility(pf.facility));
+  const isCovered = (targetIdx) => {
+    const t = facilityRect(placements[targetIdx]);
+    return powerFacilities.some(({ pf }) => {
+      if (!("inradius" in pf.facility)) return false;
+      const r = pf.facility.inradius;
+      const dims = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+      const rx0 = pf.x - r;
+      const ry0 = pf.y - r;
+      const rx1 = pf.x + dims.w - 1 + r;
+      const ry1 = pf.y + dims.h - 1 + r;
+      return t.x <= rx1 && t.x + t.w - 1 >= rx0 && t.y <= ry1 && t.y + t.h - 1 >= ry0;
+    });
+  };
+  placements.forEach((pf, i) => {
+    if (!("powerRequired" in pf.facility) || pf.facility.powerRequired <= 0) return;
+    if (!isCovered(i)) {
+      push("error", "power", `${label(i)}: \u9001\u96FB\u7BC4\u56F2\u5916\u306E\u305F\u3081\u7A3C\u50CD\u3067\u304D\u307E\u305B\u3093\u3002`, [i]);
+    }
+  });
+  const reachableFrom = (starts) => {
+    const seen = new Set(starts);
+    const visitedLinks = /* @__PURE__ */ new Set();
+    const queue = [];
+    for (const s of starts) for (const li of outLinksOf(s)) queue.push(li);
+    while (queue.length > 0) {
+      const li = queue.shift();
+      if (visitedLinks.has(li)) continue;
+      visitedLinks.add(li);
+      const nxt = links[li].to;
+      seen.add(nxt);
+      if (isConveyorFacility(placements[nxt].facility)) {
+        for (const nli of pairedOutLinks(nxt, links[li])) queue.push(nli);
+      } else {
+        for (const nli of outLinksOf(nxt)) queue.push(nli);
+      }
+    }
+    return seen;
+  };
+  const coreIdxs = placements.map((pf, i) => pf.facility.id === "Agreement Core" ? i : -1).filter((i) => i >= 0);
+  const loaderIdxs = placements.map((pf, i) => pf.facility.id === "Depot Loader" ? i : -1).filter((i) => i >= 0);
+  const stashIdxs = placements.map((pf, i) => pf.facility.id === "Protocol Stash" ? i : -1).filter((i) => i >= 0);
+  const certifySelfSustainingLoops = (initialReached) => {
+    const reached = new Set(initialReached);
+    const feedEdges = /* @__PURE__ */ new Map();
+    for (const m of machineIdxs) feedEdges.set(m, new Set(downstream.get(m)?.consumers ?? []));
+    const reach = /* @__PURE__ */ new Map();
+    for (const i of machineIdxs) {
+      const seen = /* @__PURE__ */ new Set();
+      const stack = [...feedEdges.get(i) ?? []];
+      while (stack.length > 0) {
+        const j = stack.pop();
+        if (seen.has(j)) continue;
+        seen.add(j);
+        for (const k of feedEdges.get(j) ?? []) stack.push(k);
+      }
+      reach.set(i, seen);
+    }
+    let seeded = true;
+    while (seeded) {
+      seeded = false;
+      for (const i of machineIdxs) {
+        const scc = machineIdxs.filter((j) => j === i || reach.get(i).has(j) && reach.get(j).has(i));
+        const hasCycle = scc.length > 1 || (feedEdges.get(i)?.has(i) ?? false);
+        if (!hasCycle) continue;
+        if (scc.some((j) => reached.has(j))) continue;
+        const recipes = scc.map((j) => chosenRecipe(j));
+        if (recipes.some((r) => r === null)) continue;
+        const produced = new Set(recipes.map((r) => r.producedItemId));
+        const closed = recipes.every((r) => r.ingredients.every((g) => produced.has(g.itemId)));
+        if (!closed) continue;
+        const fedInternally = scc.every((j) => scc.some((k) => feedEdges.get(k)?.has(j)));
+        if (!fedInternally) continue;
+        for (const j of scc) reached.add(j);
+        for (const j of reachableFrom(scc)) reached.add(j);
+        seeded = true;
+      }
+    }
+    return reached;
+  };
+  if (coreIdxs.length === 0) {
+    push("error", "completion", "\u5354\u7D04\u6838\u5FC3\u304C\u914D\u7F6E\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002", []);
+  } else if (coreIdxs.length > 1) {
+    push("error", "completion", "\u5354\u7D04\u6838\u5FC3\u306F1\u3064\u3060\u3051\u914D\u7F6E\u3057\u3066\u304F\u3060\u3055\u3044\u3002", coreIdxs);
+  }
+  const sources = placements.map((_, i) => i).filter((i) => isSourceFacility(i));
+  if (machineIdxs.length > 0) {
+    const reached = certifySelfSustainingLoops(reachableFrom(sources));
+    if (sources.length === 0 || sources.every((s) => outLinksOf(s).length === 0)) {
+      if (!machineIdxs.every((m) => reached.has(m))) {
+        push("error", "completion", "\u7D20\u6750\u306E\u4F9B\u7D66\u5143\uFF08\u5354\u7D04\u6838\u5FC3\u306E\u51FA\u529B\u307E\u305F\u306F\u5009\u5EAB\u642C\u51FA\u53E3\uFF09\u304C\u63A5\u7D9A\u3055\u308C\u3066\u304A\u3089\u305A\u3001\u7D20\u6750\u304C\u4F9B\u7D66\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002", coreIdxs);
+      }
+    } else if (!machineIdxs.some((m) => reached.has(m))) {
+      push("error", "completion", "\u5354\u7D04\u6838\u5FC3\u30FB\u5009\u5EAB\u642C\u51FA\u53E3\u304B\u3089\u306E\u4F9B\u7D66\u304C\u3001\u3069\u306E\u6A5F\u68B0\u306B\u3082\u5C4A\u3044\u3066\u3044\u307E\u305B\u3093\u3002", [...sources]);
+    }
+    const sinks = /* @__PURE__ */ new Set([...coreIdxs, ...stashIdxs, ...loaderIdxs.filter((i) => attachInfo[i]?.status === "attached")]);
+    const anyDelivered = machineIdxs.some((m) => {
+      const reached2 = reachableFrom([m]);
+      return [...sinks].some((s) => s !== m && reached2.has(s));
+    });
+    if (sinks.size > 0 && !anyDelivered) {
+      push("error", "completion", "\u751F\u7523\u7269\u304C\u5354\u7D04\u6838\u5FC3\u306E\u5165\u529B\uFF08\u307E\u305F\u306F\u5009\u5EAB\u642C\u5165\u53E3\u30FB\u5354\u7D04\u8CAF\u8535\u7BB1\uFF09\u307E\u3067\u5C4A\u3044\u3066\u3044\u307E\u305B\u3093\u3002", machineIdxs.slice(0, 1));
+    }
+    const produced = /* @__PURE__ */ new Map();
+    const consumed = /* @__PURE__ */ new Map();
+    for (const m of machineIdxs) {
+      const state = machineStates.get(m);
+      if (!state?.recipe) continue;
+      const entry = produced.get(state.recipe.producedItemId) ?? { rate: 0, producers: [] };
+      entry.rate += state.outRate;
+      entry.producers.push(m);
+      produced.set(state.recipe.producedItemId, entry);
+      for (const g of state.recipe.ingredients) {
+        consumed.set(g.itemId, (consumed.get(g.itemId) ?? 0) + state.cycles * g.count);
+      }
+    }
+    for (const [item, entry] of produced) {
+      const excess = entry.rate - (consumed.get(item) ?? 0);
+      if (excess <= 1e-6) continue;
+      const escaped = entry.producers.some((m) => {
+        const reached2 = reachableFrom([m]);
+        return stashIdxs.some((s) => reached2.has(s)) || [...sinks].some((s) => reached2.has(s));
+      });
+      if (!escaped) {
+        push(
+          "error",
+          "completion",
+          `\u300C${itemName(item)}\u300D\u306E\u4F59\u308A\uFF08\u7D04${Math.round(excess * 60 * 10) / 10}\u500B/\u5206\uFF09\u306E\u9003\u3052\u5148\u304C\u3042\u308A\u307E\u305B\u3093\u3002\u5354\u7D04\u8CAF\u8535\u7BB1\u3078\u63A5\u7D9A\u3057\u3066\u304F\u3060\u3055\u3044\u3002`,
+          entry.producers
+        );
+      }
+    }
+  }
+  return issues;
+}
+function traceItemRoutes(placements, targetItemId, hubPatternId) {
+  const map = new FactoryMap();
+  for (const pf of placements) map.addFacility(pf);
+  const cellIndex = /* @__PURE__ */ new Map();
+  placements.forEach((pf, i) => {
+    const r = facilityRect(pf);
+    for (let dy = 0; dy < r.h; dy++) {
+      for (let dx = 0; dx < r.w; dx++) {
+        const k = `${r.x + dx},${r.y + dy}`;
+        if (!cellIndex.has(k)) cellIndex.set(k, i);
+      }
+    }
+  });
+  const { activeHubs } = hubNetworkState(placements, hubPatternId ?? inferHubPattern(placements));
+  const attachInfo = placements.map((_, i) => depotAttachState(map, placements, i, activeHubs));
+  const isSource = (i) => placements[i].facility.id === "Agreement Core" || placements[i].facility.id === "Depot Unloader" && attachInfo[i]?.status === "attached";
+  const isSink = (i) => placements[i].facility.id === "Agreement Core" || placements[i].facility.id === "Depot Loader" && attachInfo[i]?.status === "attached";
+  const links = [];
+  const inLinks = /* @__PURE__ */ new Map();
+  const outLinks = /* @__PURE__ */ new Map();
+  placements.forEach((pf, i) => {
+    for (const out of map.getOutputs(pf)) {
+      const { nx, ny } = neighborOf(out);
+      const j = cellIndex.get(`${nx},${ny}`);
+      if (j === void 0 || j === i) continue;
+      const inp = map.getInputs(placements[j]).find((p) => p.x === nx && p.y === ny && p.dir === opposite(out.dir));
+      if (!inp) continue;
+      if (!isConveyorFacility(pf.facility) && !isConveyorFacility(placements[j].facility)) continue;
+      const li = links.length;
+      links.push({ from: i, fromPort: out, to: j, toPort: inp });
+      if (!outLinks.has(i)) outLinks.set(i, []);
+      outLinks.get(i).push(li);
+      if (!inLinks.has(j)) inLinks.set(j, []);
+      inLinks.get(j).push(li);
+    }
+  });
+  const inOf = (i) => inLinks.get(i) ?? [];
+  const outOf = (i) => outLinks.get(i) ?? [];
+  const parent = links.map((_, i) => i);
+  const find = (a) => {
+    let root = a;
+    while (parent[root] !== root) root = parent[root];
+    while (parent[a] !== root) {
+      const next = parent[a];
+      parent[a] = root;
+      a = next;
+    }
+    return root;
+  };
+  const union = (a, b) => {
+    const ra = find(a);
+    const rb = find(b);
+    if (ra !== rb) parent[rb] = ra;
+  };
+  placements.forEach((pf, i) => {
+    const f = pf.facility;
+    if (isConveyorFacility(f) && "patterns" in f) {
+      const pattern = f.patterns[pf.conveyorPatternIndex ?? 0] ?? f.patterns[0];
+      for (const c of pattern) {
+        const from = rotateDirection(c.from, pf.rotation);
+        const to = rotateDirection(c.to, pf.rotation);
+        const ins = inOf(i).filter((li) => links[li].toPort.dir === from);
+        const outs = outOf(i).filter((li) => links[li].fromPort.dir === to);
+        for (const a of ins) for (const b of outs) union(a, b);
+      }
+    } else if (f.id === "Protocol Stash") {
+      const all = [...inOf(i), ...outOf(i)];
+      for (let k = 1; k < all.length; k++) union(all[0], all[k]);
+    }
+  });
+  const lineLinks = /* @__PURE__ */ new Map();
+  links.forEach((_, li) => {
+    const root = find(li);
+    if (!lineLinks.has(root)) lineLinks.set(root, []);
+    lineLinks.get(root).push(li);
+  });
+  const linePossible = /* @__PURE__ */ new Map();
+  for (const root of lineLinks.keys()) linePossible.set(root, new Set(ALL_ITEM_IDS));
+  const lineOf = (li) => linePossible.get(find(li));
+  const intersectLine = (li, allowed) => {
+    const set = lineOf(li);
+    let changed = false;
+    for (const item of [...set]) {
+      if (!allowed.has(item)) {
+        set.delete(item);
+        changed = true;
+      }
+    }
+    return changed;
+  };
+  const machineIdxs = placements.map((pf, i) => isMachineFacility(pf.facility) ? i : -1).filter((i) => i >= 0);
+  const viable = /* @__PURE__ */ new Map();
+  for (const m of machineIdxs) {
+    let candidates = recipesByMachine.get(placements[m].facility.id) ?? [];
+    const knownKey = placements[m].recipeKey;
+    if (knownKey) {
+      const known = candidates.filter((r) => recipeKeyOf(r) === knownKey);
+      if (known.length > 0) candidates = known;
+    }
+    viable.set(m, [...candidates]);
+  }
+  if (targetItemId) {
+    const reachesSink = (start) => {
+      const visited = /* @__PURE__ */ new Set();
+      const queue = [...outOf(start)];
+      while (queue.length > 0) {
+        const li = queue.shift();
+        if (visited.has(li)) continue;
+        visited.add(li);
+        const nxt = links[li].to;
+        if (placements[nxt].facility.id === "Protocol Stash" || isSink(nxt)) return true;
+        if (isConveyorFacility(placements[nxt].facility)) queue.push(...outOf(nxt));
+      }
+      return false;
+    };
+    for (const m of machineIdxs) {
+      const forTarget = (viable.get(m) ?? []).filter((r) => r.producedItemId === targetItemId);
+      if (forTarget.length > 0 && reachesSink(m)) viable.set(m, forTarget);
+    }
+  }
+  for (let round = 0; round < 40; round++) {
+    let changed = false;
+    for (const m of machineIdxs) {
+      const recipes = viable.get(m) ?? [];
+      if (recipes.length === 0) continue;
+      const products = new Set(recipes.map((r) => r.producedItemId));
+      const ingredients = /* @__PURE__ */ new Set();
+      for (const r of recipes) for (const g of r.ingredients) ingredients.add(g.itemId);
+      for (const li of outOf(m)) if (intersectLine(li, products)) changed = true;
+      for (const li of inOf(m)) if (intersectLine(li, ingredients)) changed = true;
+    }
+    for (const m of machineIdxs) {
+      const recipes = viable.get(m) ?? [];
+      if (recipes.length <= 1) continue;
+      const inLines = [...new Set(inOf(m).map((li) => lineOf(li)))].filter((s) => s.size > 0);
+      const outLines = [...new Set(outOf(m).map((li) => lineOf(li)))].filter((s) => s.size > 0);
+      const next = recipes.filter((r) => {
+        if (outLines.length > 0 && !outLines.some((s) => s.has(r.producedItemId))) return false;
+        for (const g of r.ingredients) {
+          if (inLines.length > 0 && !inLines.some((s) => s.has(g.itemId))) return false;
+        }
+        return true;
+      });
+      if (next.length > 0 && next.length !== recipes.length) {
+        viable.set(m, next);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+  const machineProducts = /* @__PURE__ */ new Map();
+  const machineIngredients = /* @__PURE__ */ new Map();
+  for (const m of machineIdxs) {
+    const recipes = viable.get(m) ?? [];
+    machineProducts.set(m, new Set(recipes.map((r) => r.producedItemId)));
+    const ings = /* @__PURE__ */ new Set();
+    for (const r of recipes) for (const g of r.ingredients) ings.add(g.itemId);
+    machineIngredients.set(m, ings);
+  }
+  const routes = /* @__PURE__ */ new Map();
+  const ensureRoute = (item) => {
+    let entry = routes.get(item);
+    if (!entry) {
+      entry = { facilities: /* @__PURE__ */ new Set(), links: [], determined: true };
+      routes.set(item, entry);
+    }
+    return entry;
+  };
+  for (const [root, lis] of lineLinks) {
+    const possible = linePossible.get(root);
+    if (possible.size === 0) continue;
+    const endpoints = /* @__PURE__ */ new Set();
+    for (const li of lis) {
+      endpoints.add(links[li].from);
+      endpoints.add(links[li].to);
+    }
+    for (const item of possible) {
+      const endpointRelevant = [...endpoints].some(
+        (i) => machineProducts.get(i)?.has(item) || machineIngredients.get(i)?.has(item) || placements[i].facility.id === "Protocol Stash"
+      );
+      if (possible.size > 1 && !endpointRelevant) continue;
+      const entry = ensureRoute(item);
+      if (possible.size > 1) entry.determined = false;
+      for (const li of lis) {
+        entry.facilities.add(links[li].from);
+        entry.facilities.add(links[li].to);
+        entry.links.push({
+          from: links[li].from,
+          to: links[li].to,
+          fromX: links[li].fromPort.x,
+          fromY: links[li].fromPort.y,
+          toX: links[li].toPort.x,
+          toY: links[li].toPort.y
+        });
+      }
+    }
+  }
+  for (const m of machineIdxs) {
+    for (const item of machineProducts.get(m) ?? []) ensureRoute(item).facilities.add(m);
+    for (const item of machineIngredients.get(m) ?? []) ensureRoute(item).facilities.add(m);
+  }
+  for (const [item, route] of routes) {
+    routes.set(item, {
+      itemId: item,
+      facilities: [...route.facilities].sort((a, b) => a - b),
+      links: route.links,
+      determined: route.determined
+    });
+  }
+  const facilityItems = /* @__PURE__ */ new Map();
+  const addFacilityItem = (i, item) => {
+    const list = facilityItems.get(i) ?? [];
+    if (!list.includes(item)) list.push(item);
+    facilityItems.set(i, list);
+  };
+  for (const m of machineIdxs) {
+    for (const item of machineProducts.get(m) ?? []) addFacilityItem(m, item);
+    for (const item of machineIngredients.get(m) ?? []) addFacilityItem(m, item);
+  }
+  placements.forEach((pf, i) => {
+    if (isMachineFacility(pf.facility) || isPowerFacility(pf.facility)) return;
+    const lineSets = [...new Set([...inOf(i), ...outOf(i)].map((li) => lineOf(li)))].filter((s) => s.size > 0).sort((a, b) => a.size - b.size);
+    for (const set of lineSets) {
+      if (set.size > 4) continue;
+      for (const item of set) addFacilityItem(i, item);
+    }
+  });
+  return { routes, facilityItems };
+}
+
 // src/busbuild.ts
 var DELTA = {
   top: { dx: 0, dy: -1 },
@@ -5157,6 +6512,10 @@ var BusBuilder = class {
   pylonCells = /* @__PURE__ */ new Set();
   /** 固定ハブ (左辺の内側深さ2+搬出口1) を避けるための機械帯のxオフセット */
   offsetX = 0;
+  /** 折り返し配置の下半分のずれ (fold候補でのみ有効) */
+  foldDx = 0;
+  foldDy = 0;
+  foldLower = false;
   /* 配線グリッド (setupGridで初期化) */
   solidBBox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
   gridMinX = 0;
@@ -5217,9 +6576,11 @@ var BusBuilder = class {
   /** 帯配置: count台を pitch間隔で横に並べる */
   band(item, start, count, x0, pitch, y, rotation = 0) {
     const list = this.group(item);
+    const dx = this.foldLower ? this.foldDx : 0;
+    const dy = this.foldLower ? this.foldDy : 0;
     for (let i = 0; i < count; i++) {
       const inst = list[start + i];
-      if (inst) this.placeInstance(inst, this.offsetX + x0 + i * pitch, y, rotation);
+      if (inst) this.placeInstance(inst, this.offsetX + dx + x0 + i * pitch, y + dy, rotation);
     }
   }
   /** 外周固定パターンか (四号谷地)。固定では基礎は無く部品列が既設 */
@@ -5252,8 +6613,10 @@ var BusBuilder = class {
     for (let x = -6; x < right; x += DEPOT_BUS_SECTION.w) {
       this.placeFacility(DEPOT_BUS_SECTION, x, -out, 0);
     }
-    for (let y = depth; y < bottom; y += DEPOT_BUS_SECTION.w) {
-      this.placeFacility(DEPOT_BUS_SECTION, -out, y, 90);
+    if (hubPattern(this.patternId).edges.includes("left")) {
+      for (let y = depth; y < bottom; y += DEPOT_BUS_SECTION.w) {
+        this.placeFacility(DEPOT_BUS_SECTION, -out, y, 90);
+      }
     }
     const sources = [];
     topUnloaders.forEach((u, i) => {
@@ -5726,8 +7089,20 @@ var BusBuilder = class {
       maxX = Math.max(maxX, pf.x + w - 1);
       maxY = Math.max(maxY, pf.y + h - 1);
     }
-    const side = hubPattern(this.patternId).areaSide ?? Infinity;
-    this.solidBBox = this.fixedHub ? { minX: Math.max(minX, 0), minY: Math.max(minY, 0), maxX: Math.min(maxX, side - 1), maxY: Math.min(maxY, side - 1) } : { minX, minY, maxX, maxY };
+    if (this.fixedHub) {
+      let cMinX = Infinity, cMinY = Infinity, cMaxX = -Infinity, cMaxY = -Infinity;
+      for (const pf of this.facilities) {
+        if (pf.facility.id === "Depot Bus Section") continue;
+        const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+        cMinX = Math.min(cMinX, pf.x);
+        cMinY = Math.min(cMinY, pf.y);
+        cMaxX = Math.max(cMaxX, pf.x + w - 1);
+        cMaxY = Math.max(cMaxY, pf.y + h - 1);
+      }
+      this.solidBBox = { minX: Math.max(cMinX, 0), minY: Math.max(cMinY, 0), maxX: cMaxX, maxY: cMaxY };
+    } else {
+      this.solidBBox = { minX, minY, maxX, maxY };
+    }
     const margin = 3;
     this.gridMinX = minX - margin;
     this.gridMinY = minY - margin;
@@ -5736,12 +7111,12 @@ var BusBuilder = class {
     const n = this.gridW * this.gridH;
     this.solidGrid = new Uint8Array(n);
     {
-      const side2 = hubPattern(this.patternId).areaSide ?? Infinity;
+      const side = hubPattern(this.patternId).areaSide ?? Infinity;
       for (let gy = 0; gy < this.gridH; gy++) {
         for (let gx = 0; gx < this.gridW; gx++) {
           const x = this.gridMinX + gx;
           const y = this.gridMinY + gy;
-          if (this.fixedHub && (x < 0 || y < 0) || x >= side2 || y >= side2) {
+          if (this.fixedHub && (x < 0 || y < 0) || x >= side || y >= side) {
             this.solidGrid[gy * this.gridW + gx] = 1;
           }
         }
@@ -5797,9 +7172,9 @@ var BusBuilder = class {
         const y = this.gridMinY + gy;
         const idx = gy * this.gridW + gx;
         const outSteps = Math.max(bb.minX - x, x - bb.maxX, bb.minY - y, y - bb.maxY, 0);
-        const outside = outSteps > 0 ? 2.5 + outSteps * 0.8 : 0;
+        const outside = outSteps > 0 ? this.fixedHub ? 1.2 + outSteps * 0.4 : 2.5 + outSteps * 0.8 : 0;
         const dist = this.distGrid[idx];
-        const distPenalty = dist > 3 ? Math.min((dist - 3) * 0.6, this.fixedHub && hubPattern(this.patternId).areaSide !== null ? 1.2 : Infinity) : 0;
+        const distPenalty = dist > 3 ? Math.min((dist - 3) * 0.6, this.fixedHub ? 1.2 : Infinity) : 0;
         this.outsideCost[idx] = outside + distPenalty;
         const channelBias = 0.9;
         this.baseCostH[idx] = 1.6 - channelBias * rowFree[gy] + outside + distPenalty;
@@ -6763,20 +8138,21 @@ var BusBuilder = class {
       // 高密度A帯の隙間に植物粉末機 (幅3) が入るピッチを確保する
       1 + machineOf(r.denseA).w + Math.max(0, n(r.denseA) - 1) * (machineOf(r.denseA).w + 3)
     ) + this.variant.widthBonus + (this.variant.spreadBonus ?? 0);
-    const yPowderA = (this.fixedHub && large ? 4 : 6) + this.variant.topGap;
+    const fold = this.variant.fold === true;
+    const yPowderA = (fold || this.fixedHub && large ? 4 : 6) + this.variant.topGap;
     const channel = this.variant.channelBonus ?? {};
     const powderRows = this.variant.powderPerRow ? Math.ceil(n(r.powderA) / Math.max(1, Math.min(Math.floor(width / machineOf(r.powderA).w), this.variant.powderPerRow))) : 1;
-    const yDenseA = yPowderA + machineOf(r.powderA).h + 1 + (this.fixedHub && large ? 1 : 2) + this.variant.gapBonus + (channel.denseA ?? 0) + (powderRows - 1) * (machineOf(r.powderA).h + 1);
+    const yDenseA = yPowderA + machineOf(r.powderA).h + 1 + (fold ? 0 : this.fixedHub && large ? 1 : 2) + this.variant.gapBonus + (channel.denseA ?? 0) + (powderRows - 1) * (machineOf(r.powderA).h + 1);
     const ySeedU = yDenseA + machineOf(r.denseA).h + 1;
     const yPlantU = ySeedU + machineOf(r.seed).h + 1;
     const ySteel = yPlantU + machineOf(r.plant).h + 1;
     const yPart = ySteel + machineOf(r.steel).h + 1;
-    const yPack = yPart + machineOf(r.part).h + (this.fixedHub && large ? 3 : 2) + this.variant.gapBonus + (channel.pack ?? 0);
+    const yPack = yPart + machineOf(r.part).h + (fold ? 1 : this.fixedHub && large ? 3 : 2) + this.variant.gapBonus + (channel.pack ?? 0);
     const ySeedL = yPack - 1;
     const yPlantL = ySeedL + machineOf(r.seed).h + 1;
     const hasLowerLoop = n(r.plant) - plantU > 0;
-    const yDenseB = (hasLowerLoop ? yPlantL + machineOf(r.plant).h + 2 + this.variant.gapBonus : yPack + machineOf(r.target).h + 2 + this.variant.gapBonus) + (channel.denseB ?? 0);
-    const yPowderB = yDenseB + machineOf(r.denseB).h + 3 + this.variant.gapBonus + (channel.powderB ?? 0);
+    const yDenseB = (hasLowerLoop ? yPlantL + machineOf(r.plant).h + (fold ? 1 : 2) + this.variant.gapBonus : yPack + machineOf(r.target).h + (fold ? 1 : 2) + this.variant.gapBonus) + (channel.denseB ?? 0);
+    const yPowderB = yDenseB + machineOf(r.denseB).h + (fold ? 1 : 3) + this.variant.gapBonus + (channel.powderB ?? 0);
     const yMidB = yPowderB + machineOf(r.powderB).h + 1;
     const fitPitch = (count, machineW, x0, cap) => count <= 1 ? cap : Math.max(machineW, Math.min(cap, Math.floor((width - x0 - machineW) / (count - 1))));
     const pitchDenseA = fitPitch(n(r.denseA), machineOf(r.denseA).w, 1, 99) + this.variant.densePitchBonus;
@@ -6795,21 +8171,31 @@ var BusBuilder = class {
     const lanesB = rawLanes(r.rawB);
     const coreSide = hubPattern(this.patternId).areaSide;
     const coreCorner = spread > 0 && this.fixedHub && coreSide !== null;
-    const coreDx = coreCorner ? coreSide - 9 - 6 : large ? width - 6 : width - 3;
-    const coreY = coreCorner ? coreSide - 9 : large ? yDenseB : ySeedU;
+    this.foldDx = fold ? width + 2 : 0;
+    this.foldDy = fold ? yPowderA - (this.variant.foldSplit === 1 ? ySteel : yPart) : 0;
+    this.foldLower = false;
+    const coreDx = fold ? Math.max(0, width - 9) + (this.variant.coreShiftX ?? 0) : coreCorner ? coreSide - 9 - 6 : large ? width - 6 : width - 3;
+    const coreY = fold ? (this.variant.foldSplit === 1 ? ySteel : ySteel + machineOf(r.steel).h + 1) + (this.variant.coreShiftY ?? 0) : coreCorner ? coreSide - 9 : large ? yDenseB : ySeedU;
     if (this.fixedHub) {
-      this.offsetX = 6;
-      const topCount = large ? lanesA - 1 : lanesA;
-      const top = Array.from({ length: topCount }, () => ({ item: r.rawA }));
-      const left = [];
-      if (large) left.push({ y: 3, item: r.rawA });
-      const leftStartY = (large ? ySteel - 3 : yPlantL + 1) + (this.variant.leftShift ?? 0);
-      for (let i = 0; i < lanesB + 2; i++) left.push({ y: leftStartY + i * 3, item: r.rawB });
+      const hasLeft = hubPattern(this.patternId).edges.includes("left");
+      this.offsetX = hasLeft ? 6 : 2;
       const side = hubPattern(this.patternId).areaSide;
+      const topStart = (large ? this.offsetX : 2) + (this.variant.topShift ?? 0);
+      const topCap = side === null ? Infinity : Math.max(0, Math.floor((side - topStart) / DEPOT_UNLOADER.w));
+      const top = hasLeft ? Array.from({ length: Math.min(topCap, large ? lanesA - 1 : lanesA) }, () => ({ item: r.rawA })) : [
+        ...Array.from({ length: lanesA }, () => ({ item: r.rawA })),
+        ...Array.from({ length: lanesB + 2 }, () => ({ item: r.rawB }))
+      ].slice(0, topCap);
+      const left = [];
+      if (hasLeft) {
+        if (large) left.push({ y: 3, item: r.rawA });
+        const leftStartY = (large ? ySteel - 3 : yPlantL + 1) + (this.variant.leftShift ?? 0);
+        for (let i = 0; i < lanesB + 2; i++) left.push({ y: leftStartY + i * 3, item: r.rawB });
+      }
       const hubRight = side ?? this.offsetX + width + (large ? 14 : 6);
       const hubBottom = side ?? (large ? yMidB + 4 : Math.max(yMidB + 9, 74));
-      sources.push(...this.fixedHubL(hubRight, hubBottom, top, left, (large ? this.offsetX : 2) + (this.variant.topShift ?? 0)));
-      if (large) {
+      sources.push(...this.fixedHubL(hubRight, hubBottom, top, left, topStart));
+      if (large || !hasLeft) {
         const cx = this.offsetX + coreDx;
         for (const dy of [1, 4, 7]) {
           sources.push({ x: cx, y: coreY + dy, dir: "left" });
@@ -6879,11 +8265,16 @@ var BusBuilder = class {
     }
     this.band(r.seed, 0, seedU, 0, pitchSeed, ySeedU);
     this.band(r.plant, 0, plantU, this.variant.bandShift?.plant ?? 0, pitchPlant, yPlantU);
+    if (fold && this.variant.foldSplit === 1) this.foldLower = true;
     this.band(r.steel, 0, n(r.steel), 3 + (this.variant.bandShift?.steel ?? 0), pitchSteel, ySteel);
+    this.foldLower = fold;
     this.band(r.part, 0, n(r.part), 3 + (this.variant.bandShift?.steel ?? 0), pitchSteel, yPart);
     for (let u = 0; u < n(r.target); u++) {
-      this.band(r.target, u, 1, u * pitchPack + 6, 6, yPack);
-      const stash = { x: this.offsetX + u * pitchPack + 12, y: yPack };
+      this.band(r.target, u, 1, u * pitchPack + 6 + (this.variant.bandShift?.pack ?? 0), 6, yPack);
+      const stash = {
+        x: this.offsetX + (fold ? this.foldDx : 0) + u * pitchPack + 12 + (this.variant.bandShift?.pack ?? 0),
+        y: yPack + (fold ? this.foldDy : 0)
+      };
       this.stashPos.push(stash);
       this.placeFacility(PROTOCOL_STASH, stash.x, stash.y);
     }
@@ -7127,7 +8518,6 @@ var BusBuilder = class {
 };
 function buildBusLayout(plan, patternId = "wuling-city-free") {
   if (!isBusPlan(plan)) return null;
-  if (hubPattern(patternId).placement === "fixed-perimeter" && hubPattern(patternId).edges.length < 2) return null;
   const fixed = hubPattern(patternId).placement === "fixed-perimeter";
   const large = plan.totalMachines > 40;
   const primaryFlex = fixed && large;
@@ -7168,14 +8558,40 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
     { ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1 },
     { ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 }
   ];
+  {
+    const sideF = hubPattern(patternId).areaSide;
+    if (sideF !== null && sideF <= 50) {
+      for (const flex of [true, false]) {
+        for (const p of [
+          { foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 } },
+          { foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -6, bandShift: { steel: 1 }, seed: 1 },
+          { foldSplit: 1, channelBonus: { pack: 1, powderB: 1 } },
+          { channelBonus: { pack: 1, powderB: 1 } },
+          {},
+          { assignQuad: 0 },
+          { plantPitch: 7, assignQuad: 0 },
+          { splitShift: -1, assignQuad: 0 },
+          { seed: 1, assignQuad: 0 },
+          { topGap: 1, assignQuad: 0 }
+        ]) {
+          candidates.push({ ...base, flex, fold: true, ...p });
+        }
+      }
+    }
+  }
   const failures = [];
   const tried = /* @__PURE__ */ new Set();
   const ordered = candidates.map((variant, i) => {
     const size = new BusBuilder(plan, patternId, variant).placementSize();
     return { variant, i, area: size.w * size.h, size };
   }).sort((a, b) => a.area - b.area || a.i - b.i);
+  {
+    const side0 = hubPattern(patternId).areaSide;
+    if (fixed && side0 !== null && ordered.every((e) => e.size.w > side0 || e.size.h > side0)) return null;
+  }
   const allSuccesses = [];
   const bridgesOf = (r) => r.facilities.filter((f) => f.facility.id === "Belt Bridge").length;
+  const hullOf = (r) => summarizePlacements(r.facilities).hullArea;
   const bestArea = () => Math.min(...allSuccesses.map((e) => e.result.width * e.result.height));
   let builds = 0;
   const triedEntries = [];
@@ -7191,7 +8607,11 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       steelPitchBonus: effective.steelPitchBonus ?? 0,
       denseBPitchBonus: effective.denseBPitchBonus ?? 0,
       channelBonus: effective.channelBonus ?? {},
-      bandShift: effective.bandShift ?? {}
+      bandShift: effective.bandShift ?? {},
+      fold: effective.fold ?? false,
+      foldSplit: effective.foldSplit ?? 0,
+      coreShiftX: effective.coreShiftX ?? 0,
+      coreShiftY: effective.coreShiftY ?? 0
     });
     if (!force && tried.has(key5)) return false;
     tried.add(key5);
@@ -7210,7 +8630,7 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
   const fitting = side === null || !fixed ? [] : ordered.filter((e) => e.size.w <= side && e.size.h <= side);
   const stage1 = fitting.length > 0 ? [...fitting].sort((a, b) => a.i - b.i).map((e) => e.variant) : candidates;
   for (const variant of stage1) {
-    if (stage1 !== candidates && builds >= 16) break;
+    if (stage1 !== candidates && builds >= (side !== null && side <= 50 ? 8 : 16)) break;
     if (tryVariant({ ...variant, crossShare: false })) {
       tryVariant({ ...variant, crossShare: true });
       break;
@@ -7247,10 +8667,14 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       ["topShift", [-6, -3, 0, 3, 6, 9]],
       ["steelPitchBonus", [-1, 0, 1]],
       ["denseBPitchBonus", [0, 1]],
-      ["channelBonus", [{}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { denseA: 1, denseB: 1 }, { denseA: 1, pack: 1 }, { pack: 1, powderB: 1 }]],
+      ["channelBonus", [{}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { denseA: 1, denseB: 1 }, { denseA: 1, pack: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, denseB: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]],
       ["distAsc", [false, true]],
       ["powderPerRow", [void 0, 10, 12]],
-      ["bandShift", [{}, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }]]
+      ["bandShift", [{}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }, { steel: 1, pack: -2 }, { steel: 1, pack: 2 }]],
+      ["fold", [false, true]],
+      ["foldSplit", [0, 1]],
+      ["coreShiftX", [-9, -6, -3, 0]],
+      ["coreShiftY", [-2, 0, 2]]
     ];
     let rngState = plan.totalMachines * 2654435761 + Math.round(plan.requestedRate * 6e4) >>> 0;
     const rnd = () => {
@@ -7262,7 +8686,7 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       const size = new BusBuilder(plan, patternId, variant).placementSize();
       return size.w <= side && size.h <= side;
     };
-    const maxBuilds = builds + 220;
+    const maxBuilds = builds + (side !== null && side <= 50 ? 140 : 220);
     const trySearch = (variant) => {
       const before = triedEntries.length;
       if (tryVariant(variant, true)) return true;
@@ -7295,7 +8719,11 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       channelBonus: pick([{}, {}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }]),
       distAsc: pick([false, true]),
       powderPerRow: pick([void 0, void 0, void 0, 10, 12]),
-      bandShift: pick([{}, {}, {}, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }])
+      bandShift: pick([{}, {}, {}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }]),
+      // 小さいマップでは折り返し候補しか一辺に収まらない
+      fold: side !== null && side <= 50 ? true : void 0,
+      foldSplit: pick([0, 1]),
+      coreShiftX: pick([-9, -6, -3, 0])
     });
     for (const splitShift of [-1, 0, 1]) {
       for (const ppShift of [-2, 0]) {
@@ -7322,7 +8750,8 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       }
     }
     const randomBudget = builds + 60;
-    while (allSuccesses.length === 0 && builds < randomBudget) {
+    let randomAttempts = 0;
+    while (allSuccesses.length === 0 && builds < randomBudget && randomAttempts++ < 500) {
       const variant = randomVariant();
       if (!fits(variant)) continue;
       if (trySearch(variant)) break;
@@ -7372,7 +8801,7 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
     }
   }
   if (allSuccesses.length > 0) {
-    allSuccesses.sort((a, b) => a.result.width * a.result.height - b.result.width * b.result.height || bridgesOf(a.result) - bridgesOf(b.result));
+    allSuccesses.sort((a, b) => a.result.width * a.result.height - b.result.width * b.result.height || hullOf(a.result) - hullOf(b.result) || bridgesOf(a.result) - bridgesOf(b.result));
     const best2 = allSuccesses[0];
     if (bridgesOf(best2.result) > 0) {
       const configs = [
@@ -9857,6 +11286,10 @@ function* buildLayoutOptimizedSteps(plan, search = {}) {
     yield { stage: "\u5171\u6709\u5E79\u7DDA\u914D\u7F6E", detail: "\u5E2F\u914D\u7F6E\u3068\u5E79\u7DDA\u914D\u7DDA", fraction: 0.1 };
     const exact = planProductionExact(plan.targetItem, plan.requestedRate * 60);
     const bus = buildBusLayout(exact, search.hubPattern);
+    const busSide = hubPattern(search.hubPattern).areaSide;
+    if (bus && busSide !== null && busSide <= 50 && bus.violations.length > 0 && bus.violations.length <= 10) {
+      return bus;
+    }
     if (bus && bus.violations.length === 0 && auditLayout(bus).length === 0) {
       if (exact.totalMachines !== plan.totalMachines) {
         bus.fallbackNote = `\u6307\u5B9A\u30EC\u30FC\u30C8 ${Math.round(plan.requestedRate * 600) / 10}\u500B/\u5206\u3061\u3087\u3046\u3069\u306E\u69CB\u6210\u3067\u3059\u3002\u91E3\u308A\u5408\u3044\u69CB\u6210\u306E\u57FA\u672C\u5358\u4F4D\u306F ${Math.round(plan.unitRate * 600) / 10}\u500B/\u5206\u30FB${plan.totalMachines}\u53F0\u306E\u305F\u3081\u3001\u53F0\u6570\u3092\u5207\u308A\u4E0A\u3052\u3066\u4E00\u90E8\u6A5F\u68B0\u306E\u7A3C\u50CD\u7387\u3092\u4E0B\u3052\u3001\u6307\u5B9A\u30EC\u30FC\u30C8\u306B\u5408\u308F\u305B\u3066\u3044\u307E\u3059\u3002`;
@@ -9878,1359 +11311,6 @@ function* buildLayoutOptimizedSteps(plan, search = {}) {
     }
   }
   return constructive;
-}
-
-// src/manual.ts
-var ALL_FACILITIES = [...MACHINES, ...CONVEYORS, ...POWER_LINES, ...WAREHOUSES];
-var facilityById = new Map(ALL_FACILITIES.map((f) => [f.id, f]));
-function getFacilityById(id) {
-  return facilityById.get(id);
-}
-var machineIds = new Set(MACHINES.map((m) => m.id));
-var conveyorIds = new Set(CONVEYORS.map((c) => c.id));
-var powerIds = new Set(POWER_LINES.map((p) => p.id));
-function isMachineFacility(f) {
-  return machineIds.has(f.id);
-}
-function isConveyorFacility(f) {
-  return conveyorIds.has(f.id);
-}
-function isPowerFacility(f) {
-  return powerIds.has(f.id);
-}
-function facilityRect(pf) {
-  const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
-  return { x: pf.x, y: pf.y, w, h };
-}
-function rectsOverlap(a, b) {
-  return a.x <= b.x + b.w - 1 && b.x <= a.x + a.w - 1 && a.y <= b.y + b.h - 1 && b.y <= a.y + a.h - 1;
-}
-function canPlace(placements, facility, x, y, rotation, ignoreIndex = -1) {
-  if (x < 0 || y < 0) return false;
-  const rect = { x, y, ...getRotatedDimensions(facility.w, facility.h, rotation) };
-  for (let i = 0; i < placements.length; i++) {
-    if (i === ignoreIndex) continue;
-    const pf = placements[i];
-    if (pf.facility.id === "Agreement Core" && facility.id === "Agreement Core") return false;
-    if (rectsOverlap(rect, facilityRect(pf))) return false;
-  }
-  return true;
-}
-function findOverlaps(placements) {
-  const pairs = [];
-  for (let i = 0; i < placements.length; i++) {
-    for (let j = i + 1; j < placements.length; j++) {
-      if (rectsOverlap(facilityRect(placements[i]), facilityRect(placements[j]))) {
-        pairs.push({ a: i, b: j });
-      }
-    }
-  }
-  return pairs;
-}
-var BeltStroke = class _BeltStroke {
-  placements;
-  armed;
-  armedRotation;
-  armedPattern;
-  ensureHistory;
-  path = [];
-  blocked = null;
-  constructor(placements, armed, armedRotation, armedPattern, ensureHistory) {
-    this.placements = placements;
-    this.armed = armed;
-    this.armedRotation = armedRotation;
-    this.armedPattern = armedPattern;
-    this.ensureHistory = ensureHistory;
-  }
-  /** 現在の経路末端 (指がいるマス)。無ければ null */
-  get last() {
-    const tail = this.path[this.path.length - 1];
-    return tail ? { x: tail.x, y: tail.y } : null;
-  }
-  /** 経路末端の自作ベルト (選択表示用)。無ければ null */
-  get lastCreated() {
-    for (let i = this.path.length - 1; i >= 0; i--) {
-      if (this.path[i].kind === "created") return this.path[i].placement;
-    }
-    return null;
-  }
-  hitAt(x, y) {
-    for (const pf of this.placements) {
-      const r = facilityRect(pf);
-      if (x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h) return pf;
-    }
-    return null;
-  }
-  static opposite(d) {
-    return d === "top" ? "bottom" : d === "bottom" ? "top" : d === "left" ? "right" : "left";
-  }
-  static connsOf(pf) {
-    if (!("patterns" in pf.facility)) return [];
-    const pattern = pf.facility.patterns[pf.conveyorPatternIndex ?? 0] ?? pf.facility.patterns[0];
-    return pattern.map((c) => ({ from: rotateDirection(c.from, pf.rotation), to: rotateDirection(c.to, pf.rotation) }));
-  }
-  /** 単一フローの施設で from->to になる回転とパターン */
-  static orientationFor(f, from, to) {
-    if (!("patterns" in f)) return null;
-    for (const rotation of [0, 90, 180, 270]) {
-      for (let pi = 0; pi < f.patterns.length; pi++) {
-        if (f.patterns[pi].length !== 1) continue;
-        const c = f.patterns[pi][0];
-        if (rotateDirection(c.from, rotation) === from && rotateDirection(c.to, rotation) === to) {
-          return { rotation, pattern: pi };
-        }
-      }
-    }
-    return null;
-  }
-  /** 自作ベルトの向きを entry 側から travel 方向へ向ける */
-  orientCreated(cell, travel) {
-    if (cell.kind !== "created" || !cell.placement) return;
-    if (cell.placement.facility.id !== "Belt Conveyor") return;
-    const entry = cell.travel ? _BeltStroke.opposite(cell.travel) : _BeltStroke.opposite(travel);
-    const o = _BeltStroke.orientationFor(cell.placement.facility, entry, travel);
-    if (o) {
-      cell.placement.rotation = o.rotation;
-      cell.placement.conveyorPatternIndex = o.pattern;
-    }
-  }
-  /** 既存コンベアを travel 方向に通れるか。直交する直進ベルトはブリッジ化 */
-  passKind(pf, travel) {
-    const conns = _BeltStroke.connsOf(pf);
-    if (conns.some((c) => c.from === _BeltStroke.opposite(travel) && c.to === travel)) return "pass";
-    if (pf.facility.id === "Belt Conveyor" && conns.length === 1) {
-      const c = conns[0];
-      const straight = _BeltStroke.opposite(c.from) === c.to;
-      const perpendicular = (c.to === "top" || c.to === "bottom") !== (travel === "top" || travel === "bottom");
-      if (straight && perpendicular) return "bridge";
-    }
-    return null;
-  }
-  /** 既存直進ベルトを、新しい流れと交差するブリッジに変える */
-  convertToBridge(pf, travel) {
-    const bridge = CONVEYORS.find((c) => c.id === "Belt Bridge");
-    const existing = _BeltStroke.connsOf(pf)[0];
-    const vTo = existing.to === "top" || existing.to === "bottom" ? existing.to : travel;
-    const hTo = existing.to === "left" || existing.to === "right" ? existing.to : travel;
-    this.ensureHistory();
-    pf.facility = bridge;
-    pf.rotation = vTo === "top" && hTo === "right" ? 0 : vTo === "bottom" && hTo === "right" ? 90 : vTo === "bottom" && hTo === "left" ? 180 : 270;
-    pf.conveyorPatternIndex = 0;
-  }
-  /** 指を置いたマスから開始する */
-  start(x, y) {
-    const hit = this.hitAt(x, y);
-    if (hit && isConveyorFacility(hit.facility)) {
-      this.path = [{ x, y, kind: "existing", placement: hit, travel: null, snapshot: null }];
-      return;
-    }
-    if (!hit && canPlace(this.placements, this.armed, x, y, this.armedRotation)) {
-      this.ensureHistory();
-      const pf = { facility: this.armed, x, y, rotation: this.armedRotation };
-      if (isConveyorFacility(this.armed)) pf.conveyorPatternIndex = this.armedPattern;
-      this.placements.push(pf);
-      this.path = [{ x, y, kind: "created", placement: pf, travel: null, snapshot: null }];
-      return;
-    }
-    this.path = [{ x, y, kind: "anchor", placement: null, travel: null, snapshot: null }];
-  }
-  /** 指のマスまで経路を伸ばす/引き返す */
-  moveTo(x, y) {
-    let guard = 0;
-    while (this.path.length > 0 && guard++ < 1e3) {
-      const tail = this.path[this.path.length - 1];
-      if (tail.x === x && tail.y === y) {
-        this.blocked = null;
-        return;
-      }
-      const stepX = Math.sign(x - tail.x);
-      const nx = tail.x !== x ? tail.x + stepX : tail.x;
-      const ny = tail.x !== x ? tail.y : tail.y + Math.sign(y - tail.y);
-      if (!this.step(nx, ny)) return;
-    }
-  }
-  /** 隣のマスへ1歩。進めなければ false (そこで止まる) */
-  step(nx, ny) {
-    const tail = this.path[this.path.length - 1];
-    const travel = nx > tail.x ? "right" : nx < tail.x ? "left" : ny > tail.y ? "bottom" : "top";
-    const prev = this.path[this.path.length - 2];
-    if (prev && prev.x === nx && prev.y === ny) {
-      this.popTail();
-      this.blocked = null;
-      return true;
-    }
-    if (this.path.some((c) => c.x === nx && c.y === ny)) {
-      this.orientCreated(tail, travel);
-      this.blocked = { x: nx, y: ny };
-      return false;
-    }
-    if ((tail.kind === "existing" || tail.kind === "bridge") && tail.travel && travel !== tail.travel && this.path.length > 1) {
-      this.blocked = { x: nx, y: ny };
-      return false;
-    }
-    if ((tail.kind === "existing" || tail.kind === "bridge") && this.path.length === 1 && tail.placement) {
-      if (tail.kind === "bridge") {
-        const conns = _BeltStroke.connsOf(tail.placement);
-        if (!conns.some((c) => c.to === travel)) {
-          this.blocked = { x: nx, y: ny };
-          return false;
-        }
-        tail.travel = travel;
-      } else {
-        const conns = _BeltStroke.connsOf(tail.placement);
-        if (!conns.some((c) => c.to === travel)) {
-          if (this.passKind(tail.placement, travel) === "bridge") {
-            const snapshot = {
-              facility: tail.placement.facility,
-              rotation: tail.placement.rotation,
-              conveyorPatternIndex: tail.placement.conveyorPatternIndex ?? 0
-            };
-            this.convertToBridge(tail.placement, travel);
-            tail.kind = "bridge";
-            tail.snapshot = snapshot;
-          } else {
-            this.blocked = { x: nx, y: ny };
-            return false;
-          }
-        }
-        tail.travel = travel;
-      }
-    }
-    const hit = this.hitAt(nx, ny);
-    if (!hit && canPlace(this.placements, this.armed, nx, ny, this.armedRotation)) {
-      this.ensureHistory();
-      this.orientCreated(tail, travel);
-      const pf = { facility: this.armed, x: nx, y: ny, rotation: this.armedRotation };
-      if (isConveyorFacility(this.armed)) pf.conveyorPatternIndex = this.armedPattern;
-      if (this.armed.id === "Belt Conveyor") {
-        const o = _BeltStroke.orientationFor(this.armed, _BeltStroke.opposite(travel), travel);
-        if (o) {
-          pf.rotation = o.rotation;
-          pf.conveyorPatternIndex = o.pattern;
-        }
-      }
-      this.placements.push(pf);
-      this.path.push({ x: nx, y: ny, kind: "created", placement: pf, travel, snapshot: null });
-      this.blocked = null;
-      return true;
-    }
-    if (hit && isConveyorFacility(hit.facility)) {
-      const kind = this.passKind(hit, travel);
-      if (kind === "pass") {
-        this.orientCreated(tail, travel);
-        this.path.push({ x: nx, y: ny, kind: "existing", placement: hit, travel, snapshot: null });
-        this.blocked = null;
-        return true;
-      }
-      if (kind === "bridge") {
-        const snapshot = {
-          facility: hit.facility,
-          rotation: hit.rotation,
-          conveyorPatternIndex: hit.conveyorPatternIndex ?? 0
-        };
-        this.orientCreated(tail, travel);
-        this.convertToBridge(hit, travel);
-        this.path.push({ x: nx, y: ny, kind: "bridge", placement: hit, travel, snapshot });
-        this.blocked = null;
-        return true;
-      }
-    }
-    this.orientCreated(tail, travel);
-    this.blocked = { x: nx, y: ny };
-    return false;
-  }
-  /** 経路末端を回収する (自作は消し、ブリッジ化は元に戻す) */
-  popTail() {
-    const tail = this.path.pop();
-    if (tail.kind === "created" && tail.placement) {
-      const idx = this.placements.indexOf(tail.placement);
-      if (idx >= 0) this.placements.splice(idx, 1);
-    } else if (tail.kind === "bridge" && tail.placement && tail.snapshot) {
-      tail.placement.facility = tail.snapshot.facility;
-      tail.placement.rotation = tail.snapshot.rotation;
-      tail.placement.conveyorPatternIndex = tail.snapshot.conveyorPatternIndex;
-    }
-    const next = this.path[this.path.length - 1];
-    if (next && next.travel) this.orientCreated(next, next.travel);
-  }
-};
-function summarizePlacements(placements) {
-  const counts = {};
-  let maxX = 0;
-  let maxY = 0;
-  let nonBeltFacilities = 0;
-  const occupied = /* @__PURE__ */ new Set();
-  for (const pf of placements) {
-    counts[pf.facility.id] = (counts[pf.facility.id] ?? 0) + 1;
-    if (pf.facility.id !== "Belt Conveyor") nonBeltFacilities++;
-    const r = facilityRect(pf);
-    maxX = Math.max(maxX, r.x + r.w);
-    maxY = Math.max(maxY, r.y + r.h);
-    for (let y = Math.max(0, r.y); y < r.y + r.h; y++) {
-      for (let x = Math.max(0, r.x); x < r.x + r.w; x++) occupied.add(y * 4096 + x);
-    }
-  }
-  const outside = /* @__PURE__ */ new Set();
-  const queue = [];
-  for (let x = 0; x < maxX; x++) for (const y of [0, maxY - 1]) queue.push([x, y]);
-  for (let y = 0; y < maxY; y++) for (const x of [0, maxX - 1]) queue.push([x, y]);
-  while (queue.length > 0) {
-    const [x, y] = queue.pop();
-    if (x < 0 || y < 0 || x >= maxX || y >= maxY) continue;
-    const k = y * 4096 + x;
-    if (outside.has(k) || occupied.has(k)) continue;
-    outside.add(k);
-    queue.push([x + 1, y], [x - 1, y], [x, y + 1], [x, y - 1]);
-  }
-  const hullArea2 = maxX * maxY - outside.size;
-  return {
-    width: maxX,
-    height: maxY,
-    area: maxX * maxY,
-    hullArea: hullArea2,
-    emptyInHull: hullArea2 - occupied.size,
-    totalFacilities: placements.length,
-    nonBeltFacilities,
-    counts
-  };
-}
-function inferHubPattern(placements) {
-  if (placements.some((pf) => pf.facility.id === "Depot Bus Port")) return "wuling-city-free";
-  return "valley-core-fixed";
-}
-function exportLayout(placements, target, checkProblems, hubPatternId) {
-  const summary = summarizePlacements(placements);
-  return {
-    version: 1,
-    target,
-    hubPattern: hubPatternId ?? inferHubPattern(placements),
-    summary: { ...summary, checkProblems },
-    placements: placements.map((pf) => {
-      const entry = {
-        facilityId: pf.facility.id,
-        x: pf.x,
-        y: pf.y,
-        rotation: pf.rotation
-      };
-      if (isConveyorFacility(pf.facility)) {
-        entry.conveyorPatternIndex = pf.conveyorPatternIndex ?? 0;
-      }
-      if (pf.recipeKey) entry.recipeKey = pf.recipeKey;
-      return entry;
-    })
-  };
-}
-var VALID_ROTATIONS = [0, 90, 180, 270];
-function importLayout(data) {
-  if (typeof data !== "object" || data === null) {
-    throw new Error("JSON\u306E\u5F62\u5F0F\u304C\u6B63\u3057\u304F\u3042\u308A\u307E\u305B\u3093\uFF08\u30AA\u30D6\u30B8\u30A7\u30AF\u30C8\u3067\u306F\u3042\u308A\u307E\u305B\u3093\uFF09\u3002");
-  }
-  const root = data;
-  if (root.version !== 1) {
-    throw new Error(`\u672A\u5BFE\u5FDC\u306E\u30D0\u30FC\u30B8\u30E7\u30F3\u3067\u3059: ${String(root.version)}`);
-  }
-  if (!Array.isArray(root.placements)) {
-    throw new Error("placements \u304C\u914D\u5217\u3067\u306F\u3042\u308A\u307E\u305B\u3093\u3002");
-  }
-  const errors = [];
-  const placements = [];
-  root.placements.forEach((raw, idx) => {
-    const label = `${idx + 1}\u4EF6\u76EE`;
-    if (typeof raw !== "object" || raw === null) {
-      errors.push(`${label}: \u30AA\u30D6\u30B8\u30A7\u30AF\u30C8\u3067\u306F\u3042\u308A\u307E\u305B\u3093\u3002`);
-      return;
-    }
-    const e = raw;
-    const facility = typeof e.facilityId === "string" ? getFacilityById(e.facilityId) : void 0;
-    if (!facility) {
-      errors.push(`${label}: \u4E0D\u660E\u306A\u65BD\u8A2DID\u3067\u3059: ${String(e.facilityId)}`);
-      return;
-    }
-    const allowNeg = facility.id === "Depot Bus Section" ? -6 : 0;
-    if (typeof e.x !== "number" || typeof e.y !== "number" || !Number.isInteger(e.x) || !Number.isInteger(e.y) || e.x < allowNeg || e.y < allowNeg) {
-      errors.push(`${label} (${facility.name}): \u5EA7\u6A19\u304C\u4E0D\u6B63\u3067\u3059\u3002`);
-      return;
-    }
-    if (typeof e.rotation !== "number" || !VALID_ROTATIONS.includes(e.rotation)) {
-      errors.push(`${label} (${facility.name}): \u56DE\u8EE2\u304C\u4E0D\u6B63\u3067\u3059\u3002`);
-      return;
-    }
-    const pf = { facility, x: e.x, y: e.y, rotation: e.rotation };
-    if (typeof e.recipeKey === "string") pf.recipeKey = e.recipeKey;
-    if (isConveyorFacility(facility) && "patterns" in facility) {
-      const pi = e.conveyorPatternIndex;
-      if (pi !== void 0) {
-        if (typeof pi !== "number" || !Number.isInteger(pi) || pi < 0 || pi >= facility.patterns.length) {
-          errors.push(`${label} (${facility.name}): \u30B3\u30F3\u30D9\u30A2\u30D1\u30BF\u30FC\u30F3\u304C\u4E0D\u6B63\u3067\u3059\u3002`);
-          return;
-        }
-        pf.conveyorPatternIndex = pi;
-      } else {
-        pf.conveyorPatternIndex = 0;
-      }
-    }
-    placements.push(pf);
-  });
-  if (errors.length > 0) {
-    throw new Error(errors.join("\n"));
-  }
-  const overlaps = findOverlaps(placements);
-  if (overlaps.length > 0) {
-    const msgs = overlaps.map(({ a, b }) => {
-      const pa = placements[a];
-      const pb = placements[b];
-      return `${pa.facility.name}\uFF08${pa.x},${pa.y}\uFF09\u3068${pb.facility.name}\uFF08${pb.x},${pb.y}\uFF09\u304C\u91CD\u306A\u3063\u3066\u3044\u307E\u3059\u3002`;
-    });
-    throw new Error(msgs.join("\n"));
-  }
-  const cores = placements.filter((pf) => pf.facility.id === "Agreement Core").length;
-  if (cores > 1) {
-    throw new Error("\u5354\u7D04\u6838\u5FC3\u304C\u8907\u6570\u542B\u307E\u308C\u3066\u3044\u307E\u3059\uFF081\u3064\u3060\u3051\u914D\u7F6E\u3067\u304D\u307E\u3059\uFF09\u3002");
-  }
-  let target = { itemId: null, ratePerMin: null };
-  if (typeof root.target === "object" && root.target !== null) {
-    const t = root.target;
-    target = {
-      itemId: typeof t.itemId === "string" ? t.itemId : null,
-      ratePerMin: typeof t.ratePerMin === "number" ? t.ratePerMin : null
-    };
-  }
-  const hubPattern2 = HUB_PATTERNS.some((pat) => pat.id === root.hubPattern) ? root.hubPattern : inferHubPattern(placements);
-  return { placements, target, hubPattern: hubPattern2 };
-}
-var EPS = 1e-9;
-var SIDE_NAMES = { top: "\u4E0A", bottom: "\u4E0B", left: "\u5DE6", right: "\u53F3" };
-var ALL_ITEM_IDS = ITEMS.map((i) => i.id);
-function emptyFlow() {
-  return { items: /* @__PURE__ */ new Map(), unknown: 0 };
-}
-function flowTotal(f) {
-  let t = f.unknown;
-  for (const v of f.items.values()) t += v;
-  return t;
-}
-function addFlow(dst, src) {
-  dst.unknown += src.unknown;
-  for (const [k, v] of src.items) dst.items.set(k, (dst.items.get(k) ?? 0) + v);
-}
-function scaledFlow(src, ratio) {
-  const out = emptyFlow();
-  out.unknown = src.unknown * ratio;
-  for (const [k, v] of src.items) out.items.set(k, v * ratio);
-  return out;
-}
-function neighborOf(port) {
-  if (port.dir === "top") return { nx: port.x, ny: port.y - 1 };
-  if (port.dir === "bottom") return { nx: port.x, ny: port.y + 1 };
-  if (port.dir === "left") return { nx: port.x - 1, ny: port.y };
-  return { nx: port.x + 1, ny: port.y };
-}
-function opposite(dir) {
-  if (dir === "top") return "bottom";
-  if (dir === "bottom") return "top";
-  if (dir === "left") return "right";
-  return "left";
-}
-var recipesByMachine = /* @__PURE__ */ new Map();
-for (const r of RECIPES) {
-  const list = recipesByMachine.get(r.machineId) ?? [];
-  list.push(r);
-  recipesByMachine.set(r.machineId, list);
-}
-function recipeKeyOf(recipe) {
-  return `${recipe.machineId}|${recipe.producedItemId}|${recipe.ingredients.map((g) => `${g.itemId}x${g.count}`).join(",")}`;
-}
-function checkIntegrity(placements, targetItemId, hubPatternId) {
-  const issues = [];
-  const push = (severity, category, message, facilities) => {
-    issues.push({ severity, category, message, facilities });
-  };
-  const label = (i) => {
-    const pf = placements[i];
-    return `${pf.facility.name}\uFF08${pf.x},${pf.y}\uFF09`;
-  };
-  for (const { a, b } of findOverlaps(placements)) {
-    push("error", "occupancy", `${label(a)} \u3068 ${label(b)} \u304C\u91CD\u306A\u3063\u3066\u3044\u307E\u3059\u3002`, [a, b]);
-  }
-  const map = new FactoryMap();
-  for (const pf of placements) map.addFacility(pf);
-  const cellIndex = /* @__PURE__ */ new Map();
-  placements.forEach((pf, i) => {
-    const r = facilityRect(pf);
-    for (let dy = 0; dy < r.h; dy++) {
-      for (let dx = 0; dx < r.w; dx++) {
-        const k = `${r.x + dx},${r.y + dy}`;
-        if (!cellIndex.has(k)) cellIndex.set(k, i);
-      }
-    }
-  });
-  const getInPorts = (i) => map.getInputs(placements[i]);
-  const getOutPorts = (i) => map.getOutputs(placements[i]);
-  const links = [];
-  const connectedInputs = /* @__PURE__ */ new Map();
-  const connectedOutputs = /* @__PURE__ */ new Map();
-  const { activeHubs } = hubNetworkState(placements, hubPatternId ?? inferHubPattern(placements));
-  const attachInfo = placements.map((_, i) => depotAttachState(map, placements, i, activeHubs));
-  const directAdjacencies = [];
-  const directPairKeys = /* @__PURE__ */ new Set();
-  placements.forEach((pf, i) => {
-    for (const out of getOutPorts(i)) {
-      const { nx, ny } = neighborOf(out);
-      const j = cellIndex.get(`${nx},${ny}`);
-      if (j === void 0 || j === i) continue;
-      const inp = getInPorts(j).find((p) => p.x === nx && p.y === ny && p.dir === opposite(out.dir));
-      if (!inp) continue;
-      if (!isConveyorFacility(pf.facility) && !isConveyorFacility(placements[j].facility)) {
-        const pairKey = `${i}->${j}`;
-        if (!directPairKeys.has(pairKey)) {
-          directPairKeys.add(pairKey);
-          directAdjacencies.push({ from: i, to: j, dir: out.dir });
-        }
-        continue;
-      }
-      const linkIdx = links.length;
-      links.push({ from: i, fromPort: out, to: j, toPort: inp });
-      if (!connectedOutputs.has(i)) connectedOutputs.set(i, /* @__PURE__ */ new Set());
-      connectedOutputs.get(i).add(linkIdx);
-      if (!connectedInputs.has(j)) connectedInputs.set(j, /* @__PURE__ */ new Set());
-      connectedInputs.get(j).add(linkIdx);
-    }
-  });
-  for (const d of directAdjacencies) {
-    push(
-      "error",
-      "connection",
-      `${label(d.from)}: ${SIDE_NAMES[d.dir]}\u5074\u306E\u30DD\u30FC\u30C8\u304C ${label(d.to)} \u3068\u76F4\u63A5\u5411\u304B\u3044\u5408\u3063\u3066\u3044\u307E\u3059\u3002\u65BD\u8A2D\u540C\u58EB\u306F\u76F4\u63A5\u63A5\u7D9A\u3067\u304D\u306A\u3044\u305F\u3081\u3001\u9593\u306B\u30D9\u30EB\u30C8\u30B3\u30F3\u30D9\u30A2\u30921\u30DE\u30B9\u4EE5\u4E0A\u631F\u3093\u3067\u304F\u3060\u3055\u3044\uFF08\u3053\u306E\u96A3\u63A5\u306F\u63A5\u7D9A\u3068\u3057\u3066\u6271\u308F\u308C\u307E\u305B\u3093\uFF09\u3002`,
-      [d.from, d.to]
-    );
-  }
-  placements.forEach((pf, i) => {
-    if (pf.facility.id !== "Depot Unloader" && pf.facility.id !== "Depot Loader") return;
-    const attach = attachInfo[i];
-    if (attach?.status === "attached") return;
-    if (attach?.status === "inactive-hub") {
-      push(
-        "error",
-        "connection",
-        `${label(i)}: \u4ED8\u7740\u5148\u306E\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u304C\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u57FA\u790E\u306B\u63A5\u7D9A\u3055\u308C\u3066\u3044\u306A\u3044\u305F\u3081\u6A5F\u80FD\u3057\u3066\u3044\u307E\u305B\u3093\u3002\u30CF\u30D6\u90E8\u54C1\u3092\u57FA\u790E\u307E\u305F\u306F\u7A3C\u50CD\u4E2D\u306E\u30CF\u30D6\u90E8\u54C1\u306B\u63A5\u7D9A\u3057\u3066\u304F\u3060\u3055\u3044\u3002`,
-        [i]
-      );
-    } else {
-      push(
-        "error",
-        "connection",
-        `${label(i)}: \u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u306B\u4ED8\u7740\u3057\u3066\u3044\u307E\u305B\u3093\u3002\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u57FA\u790E\u307E\u305F\u306F\u7A3C\u50CD\u4E2D\u306E\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u90E8\u54C1\u306B\u3001\u30DD\u30FC\u30C8\u3068\u53CD\u5BFE\u5074\u306E\u80CC\u9762\u3092\u63A5\u3057\u3066\u8A2D\u7F6E\u3057\u3066\u304F\u3060\u3055\u3044\uFF08\u5354\u7D04\u6838\u5FC3\u306B\u4ED8\u3051\u308B\u8A2D\u5099\u3067\u306F\u3042\u308A\u307E\u305B\u3093\uFF09\u3002`,
-        [i]
-      );
-    }
-  });
-  placements.forEach((pf, i) => {
-    if (pf.facility.id !== "Depot Bus Section") return;
-    if (activeHubs.has(i)) return;
-    push(
-      "error",
-      "connection",
-      `${label(i)}: \u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u57FA\u790E\u306B\u63A5\u7D9A\u3055\u308C\u3066\u3044\u306A\u3044\u305F\u3081\u6A5F\u80FD\u3057\u3066\u3044\u307E\u305B\u3093\u3002\u57FA\u790E\u307E\u305F\u306F\u7A3C\u50CD\u4E2D\u306E\u30CF\u30D6\u90E8\u54C1\u306B\u63A5\u3057\u3066\u8A2D\u7F6E\u3057\u3066\u304F\u3060\u3055\u3044\u3002`,
-      [i]
-    );
-  });
-  {
-    const pat = hubPattern(hubPatternId ?? inferHubPattern(placements));
-    const cores = placements.filter((pf) => pf.facility.id === "Agreement Core").length;
-    if (cores > 1) push("error", "occupancy", `\u5354\u7D04\u6838\u5FC3\u306F1\u30A8\u30EA\u30A2\u306B1\u3064\u3060\u3051\u8A2D\u7F6E\u3055\u308C\u307E\u3059\uFF08\u73FE\u5728${cores}\u500B\uFF09\u3002`, []);
-    const sections = placements.filter((pf) => pf.facility.id === "Depot Bus Section");
-    const bases = placements.filter((pf) => pf.facility.id === "Depot Bus Port");
-    if (pat.placement === "fixed-perimeter") {
-      if (bases.length > 0) push("error", "occupancy", `${pat.name}\u3067\u306F\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u57FA\u790E\u306F\u5B58\u5728\u3057\u307E\u305B\u3093\uFF08\u56FA\u5B9A\u90E8\u54C1\u304C\u65E2\u8A2D\u3067\u3059\uFF09\u3002`, []);
-      const usesHub = sections.length > 0 || placements.some((pf) => pf.facility.id === "Depot Unloader" || pf.facility.id === "Depot Loader");
-      if (usesHub && placements.length > 0) {
-        let maxX = 0;
-        let maxY = 0;
-        for (const pf of placements) {
-          const r = facilityRect(pf);
-          maxX = Math.max(maxX, r.x + r.w);
-          maxY = Math.max(maxY, r.y + r.h);
-        }
-        const out = 4 - pat.insideDepth;
-        const topCover = new Array(maxX).fill(false);
-        const leftCover = new Array(maxY).fill(false);
-        for (let y = 0; y < Math.min(pat.insideDepth, maxY); y++) leftCover[y] = true;
-        for (const pf of sections) {
-          if (pf.rotation === 0 && pf.y === -out && pat.edges.includes("top")) {
-            for (let x = Math.max(pf.x, 0); x < Math.min(pf.x + 8, maxX); x++) topCover[x] = true;
-          } else if (pf.rotation === 90 && pf.x === -out && pat.edges.includes("left")) {
-            for (let y = Math.max(pf.y, 0); y < Math.min(pf.y + 8, maxY); y++) leftCover[y] = true;
-          } else {
-            push("error", "occupancy", `${label(placements.indexOf(pf))}: \u56FA\u5B9A\u30CF\u30D6\u90E8\u54C1\u306F${pat.shape}\u306B\u534A\u5206\u304C\u7BC4\u56F2\u5916\u306E\u5F62\u3067\u65E2\u8A2D\u3067\u3059\uFF08\u79FB\u52D5\u30FB\u8FFD\u52A0\u306F\u3067\u304D\u307E\u305B\u3093\uFF09\u3002`, [placements.indexOf(pf)]);
-          }
-        }
-        if (pat.edges.includes("top") && topCover.some((c) => !c)) push("error", "occupancy", "\u56FA\u5B9A\u30CF\u30D6\u306E\u4E0A\u8FBA\u306B\u6B20\u3051\u304C\u3042\u308A\u307E\u3059\uFF08\u5E38\u8A2D\u3067\u7AEF\u304B\u3089\u7AEF\u307E\u3067\u8A2D\u7F6E\u3055\u308C\u3066\u3044\u307E\u3059\uFF09\u3002", []);
-        if (pat.edges.includes("left") && leftCover.some((c) => !c)) push("error", "occupancy", "\u56FA\u5B9A\u30CF\u30D6\u306E\u5DE6\u8FBA\u306B\u6B20\u3051\u304C\u3042\u308A\u307E\u3059\uFF08\u5E38\u8A2D\u3067\u7AEF\u304B\u3089\u7AEF\u307E\u3067\u8A2D\u7F6E\u3055\u308C\u3066\u3044\u307E\u3059\uFF09\u3002", []);
-      }
-    } else {
-      if (sections.length > 0 && bases.length === 0) push("error", "connection", `${pat.name}\u3067\u306F\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u57FA\u790E\u304C\u8D77\u70B9\u3068\u3057\u3066\u5FC5\u8981\u3067\u3059\u3002`, []);
-      if (pat.sectionLimit !== null && sections.length > pat.sectionLimit) push("error", "occupancy", `\u5009\u5EAB\u9023\u7D50\u30CF\u30D6\u90E8\u54C1\u304C${pat.name}\u306E\u4E0A\u9650${pat.sectionLimit}\u500B\u3092\u8D85\u3048\u3066\u3044\u307E\u3059\uFF08${sections.length}\u500B\uFF09\u3002`, []);
-    }
-  }
-  const inLinksOf = (i) => [...connectedInputs.get(i) ?? []];
-  const outLinksOf = (i) => [...connectedOutputs.get(i) ?? []];
-  const machineIdxs = placements.map((pf, i) => isMachineFacility(pf.facility) ? i : -1).filter((i) => i >= 0);
-  const isSourceFacility = (i) => placements[i].facility.id === "Agreement Core" || placements[i].facility.id === "Depot Unloader" && attachInfo[i]?.status === "attached";
-  const isSinkFacility = (i) => placements[i].facility.id === "Agreement Core" || placements[i].facility.id === "Depot Loader" && attachInfo[i]?.status === "attached";
-  placements.forEach((pf, i) => {
-    const f = pf.facility;
-    if (isPowerFacility(f)) return;
-    if (isConveyorFacility(f)) {
-      if (inLinksOf(i).length === 0 && outLinksOf(i).length === 0) {
-        push("warning", "connection", `${label(i)}: \u3069\u3053\u306B\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002`, [i]);
-      }
-      return;
-    }
-    const hasInputs = "inputs" in f && f.inputs.length > 0;
-    const hasOutputs = "outputs" in f && f.outputs.length > 0;
-    if (isMachineFacility(f) || f.id === "Protocol Stash") {
-      if (hasInputs && inLinksOf(i).length === 0) {
-        push("error", "connection", `${label(i)}: \u5165\u529B\u304C1\u3064\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002`, [i]);
-      }
-      if (f.id !== "Protocol Stash" && hasOutputs && outLinksOf(i).length === 0) {
-        push("error", "connection", `${label(i)}: \u51FA\u529B\u304C1\u3064\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002`, [i]);
-      }
-    }
-    if (f.id === "Depot Loader" && inLinksOf(i).length === 0) {
-      push("warning", "connection", `${label(i)}: \u4F55\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002`, [i]);
-    }
-    if (f.id === "Depot Unloader" && outLinksOf(i).length === 0) {
-      push("warning", "connection", `${label(i)}: \u4F55\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002`, [i]);
-    }
-    const checkFacing = (ports, isInput) => {
-      const samePort = (a, b) => a.x === b.x && a.y === b.y && a.dir === b.dir;
-      for (const port of ports) {
-        const linked = isInput ? inLinksOf(i).some((li) => samePort(links[li].toPort, port)) : outLinksOf(i).some((li) => samePort(links[li].fromPort, port));
-        if (linked) continue;
-        const { nx, ny } = neighborOf(port);
-        const j = cellIndex.get(`${nx},${ny}`);
-        if (j === void 0 || j === i) continue;
-        const neighborPorts = [...map.getInputs(placements[j]), ...map.getOutputs(placements[j])];
-        const facing = neighborPorts.some((p) => p.x === nx && p.y === ny && p.dir === opposite(port.dir));
-        if (facing) {
-          push(
-            "error",
-            "connection",
-            `${label(i)}: ${SIDE_NAMES[port.dir]}\u5074\u306E\u30DD\u30FC\u30C8\u304C ${label(j)} \u3068\u5411\u304B\u3044\u5408\u3063\u3066\u3044\u307E\u3059\u304C\u63A5\u7D9A\u3067\u304D\u3066\u3044\u307E\u305B\u3093\uFF08\u5165\u529B\u540C\u58EB\u30FB\u51FA\u529B\u540C\u58EB\u306E\u5411\u304B\u3044\u5408\u3044\u3001\u307E\u305F\u306F\u5411\u304D\u306E\u4E0D\u4E00\u81F4\uFF09\u3002`,
-            [i, j]
-          );
-        }
-      }
-    };
-    checkFacing(map.getInputs(pf), true);
-    checkFacing(map.getOutputs(pf), false);
-  });
-  const pairedOutLinks = (i, inLink) => {
-    const pf = placements[i];
-    const f = pf.facility;
-    if (isConveyorFacility(f) && "patterns" in f) {
-      const pattern = f.patterns[pf.conveyorPatternIndex ?? 0] ?? f.patterns[0];
-      if (!pattern) return [];
-      const outs = [];
-      for (const c of pattern) {
-        if (rotateDirection(c.from, pf.rotation) !== inLink.toPort.dir) continue;
-        const to = rotateDirection(c.to, pf.rotation);
-        for (const li of outLinksOf(i)) {
-          if (links[li].fromPort.dir === to) outs.push(li);
-        }
-      }
-      return outs;
-    }
-    return outLinksOf(i);
-  };
-  const downstreamOf = (start) => {
-    const consumers = /* @__PURE__ */ new Set();
-    let sinkReached = false;
-    const visitedLinks = /* @__PURE__ */ new Set();
-    const queue = [...outLinksOf(start)];
-    while (queue.length > 0) {
-      const li = queue.shift();
-      if (visitedLinks.has(li)) continue;
-      visitedLinks.add(li);
-      const nxt = links[li].to;
-      if (isMachineFacility(placements[nxt].facility)) {
-        consumers.add(nxt);
-      } else if (placements[nxt].facility.id === "Protocol Stash" || isSinkFacility(nxt)) {
-        sinkReached = true;
-      } else if (isConveyorFacility(placements[nxt].facility)) {
-        for (const nli of pairedOutLinks(nxt, links[li])) queue.push(nli);
-      }
-    }
-    return { consumers, sinkReached };
-  };
-  const downstream = /* @__PURE__ */ new Map();
-  for (const m of machineIdxs) downstream.set(m, downstreamOf(m));
-  const viable = /* @__PURE__ */ new Map();
-  for (const m of machineIdxs) {
-    let candidates = recipesByMachine.get(placements[m].facility.id) ?? [];
-    const knownKey = placements[m].recipeKey;
-    if (knownKey) {
-      const known = candidates.filter((r) => recipeKeyOf(r) === knownKey);
-      if (known.length > 0) candidates = known;
-    }
-    if (targetItemId && downstream.get(m)?.sinkReached) {
-      const forTarget = candidates.filter((r) => r.producedItemId === targetItemId);
-      if (forTarget.length > 0) candidates = forTarget;
-    }
-    viable.set(m, [...candidates]);
-  }
-  const computeLinkPossible = () => {
-    const possible = links.map(() => /* @__PURE__ */ new Set());
-    for (let iter = 0; iter < placements.length + links.length + 5; iter++) {
-      let changed = false;
-      const setLink = (li, items) => {
-        for (const item of items) {
-          if (!possible[li].has(item)) {
-            possible[li].add(item);
-            changed = true;
-          }
-        }
-      };
-      placements.forEach((pf, i) => {
-        const f = pf.facility;
-        const outLinks = outLinksOf(i);
-        if (isSourceFacility(i)) {
-          for (const li of outLinks) setLink(li, ALL_ITEM_IDS);
-          return;
-        }
-        if (isMachineFacility(f)) {
-          const products = new Set((viable.get(i) ?? []).map((r) => r.producedItemId));
-          for (const li of outLinks) setLink(li, products);
-          return;
-        }
-        if (f.id === "Protocol Stash") {
-          const union = /* @__PURE__ */ new Set();
-          for (const li of inLinksOf(i)) for (const item of possible[li]) union.add(item);
-          for (const li of outLinks) setLink(li, union);
-          return;
-        }
-        if (isConveyorFacility(f) && "patterns" in f) {
-          const pattern = f.patterns[pf.conveyorPatternIndex ?? 0] ?? f.patterns[0];
-          const conns = pattern.map((c) => ({ from: rotateDirection(c.from, pf.rotation), to: rotateDirection(c.to, pf.rotation) }));
-          if (f.id === "Splitter" || f.id === "Converger") {
-            const union = /* @__PURE__ */ new Set();
-            for (const li of inLinksOf(i)) for (const item of possible[li]) union.add(item);
-            for (const li of outLinks) setLink(li, union);
-          } else {
-            for (const c of conns) {
-              const inflow = /* @__PURE__ */ new Set();
-              for (const li of inLinksOf(i)) {
-                if (links[li].toPort.dir === c.from) for (const item of possible[li]) inflow.add(item);
-              }
-              for (const li of outLinks) {
-                if (links[li].fromPort.dir === c.to) setLink(li, inflow);
-              }
-            }
-          }
-        }
-      });
-      if (!changed) break;
-    }
-    return possible;
-  };
-  let linkPossible = computeLinkPossible();
-  for (let round = 0; round < 20; round++) {
-    let pruned = false;
-    for (const m of machineIdxs) {
-      const current = viable.get(m) ?? [];
-      if (current.length === 0) continue;
-      const inLinks = inLinksOf(m);
-      if (inLinks.length === 0) continue;
-      const usableInLinks = inLinks.filter((li) => linkPossible[li].size > 0);
-      const { consumers, sinkReached } = downstream.get(m);
-      const consumerIngredients = /* @__PURE__ */ new Set();
-      for (const c of consumers) {
-        const consumerRecipes = (viable.get(c) ?? []).length > 0 ? viable.get(c) : recipesByMachine.get(placements[c].facility.id) ?? [];
-        for (const r of consumerRecipes) for (const g of r.ingredients) consumerIngredients.add(g.itemId);
-      }
-      const next = current.filter((r) => {
-        if (usableInLinks.length > 0) {
-          for (const g of r.ingredients) {
-            if (!usableInLinks.some((li) => linkPossible[li].has(g.itemId))) return false;
-          }
-          for (const li of usableInLinks) {
-            if (!r.ingredients.some((g) => linkPossible[li].has(g.itemId))) return false;
-          }
-        }
-        if (consumers.size > 0 && !sinkReached) {
-          if (!consumerIngredients.has(r.producedItemId)) return false;
-        }
-        return true;
-      });
-      if (next.length !== current.length) {
-        viable.set(m, next);
-        pruned = true;
-      }
-    }
-    linkPossible = computeLinkPossible();
-    if (!pruned) break;
-  }
-  const linkFlows = links.map(() => emptyFlow());
-  const machineStates = /* @__PURE__ */ new Map();
-  const chosenRecipe = (m) => {
-    const v = viable.get(m) ?? [];
-    if (v.length === 1) return v[0];
-    if (v.length > 1 && v.every((r) => r.producedItemId === v[0].producedItemId)) return v[0];
-    return null;
-  };
-  const computeOutflows = (i) => {
-    const result = /* @__PURE__ */ new Map();
-    const pf = placements[i];
-    const f = pf.facility;
-    const inLinks = inLinksOf(i);
-    const outLinks = outLinksOf(i);
-    const setOut = (linkIdx, flow) => {
-      const cur = result.get(linkIdx) ?? emptyFlow();
-      addFlow(cur, flow);
-      result.set(linkIdx, cur);
-    };
-    if (isConveyorFacility(f) && "patterns" in f) {
-      const pattern = f.patterns[pf.conveyorPatternIndex ?? 0] ?? f.patterns[0];
-      const conns = pattern.map((c) => ({ from: rotateDirection(c.from, pf.rotation), to: rotateDirection(c.to, pf.rotation) }));
-      if (f.id === "Splitter") {
-        const inflow = emptyFlow();
-        for (const li of inLinks) addFlow(inflow, linkFlows[li]);
-        const targets = conns.map((c) => outLinks.find((li) => links[li].fromPort.dir === c.to)).filter((v) => v !== void 0);
-        const uniqueTargets = [...new Set(targets)];
-        if (uniqueTargets.length > 0) {
-          for (const li of uniqueTargets) setOut(li, scaledFlow(inflow, 1 / uniqueTargets.length));
-        }
-      } else if (f.id === "Converger") {
-        const inflow = emptyFlow();
-        for (const li of inLinks) addFlow(inflow, linkFlows[li]);
-        for (const li of outLinks) setOut(li, inflow);
-      } else {
-        for (const c of conns) {
-          const inflow = emptyFlow();
-          for (const li of inLinks) {
-            if (links[li].toPort.dir === c.from) addFlow(inflow, linkFlows[li]);
-          }
-          for (const li of outLinks) {
-            if (links[li].fromPort.dir === c.to) setOut(li, inflow);
-          }
-        }
-      }
-      return result;
-    }
-    if (isSourceFacility(i)) {
-      for (const li of outLinks) {
-        const flow = emptyFlow();
-        flow.unknown = BELT_RATE;
-        setOut(li, flow);
-      }
-      return result;
-    }
-    if (f.id === "Protocol Stash") {
-      if (outLinks.length > 0) {
-        const inflow = emptyFlow();
-        for (const li of inLinks) addFlow(inflow, linkFlows[li]);
-        for (const li of outLinks) setOut(li, scaledFlow(inflow, 1 / outLinks.length));
-      }
-      return result;
-    }
-    if (isMachineFacility(f)) {
-      const inflow = emptyFlow();
-      for (const li of inLinks) addFlow(inflow, linkFlows[li]);
-      const recipe = chosenRecipe(i);
-      let state;
-      if (recipe) {
-        const maxCycles = 1 / recipe.processingTime;
-        let cycles = maxCycles;
-        let unknownLeft = inflow.unknown;
-        for (const g of recipe.ingredients) {
-          const known = inflow.items.get(g.itemId) ?? 0;
-          const avail = known + unknownLeft;
-          cycles = Math.min(cycles, avail / g.count);
-          unknownLeft = Math.max(0, unknownLeft - Math.max(0, cycles * g.count - known));
-        }
-        if (!Number.isFinite(cycles) || cycles < 0) cycles = 0;
-        const outRate = cycles * recipe.producedCount;
-        state = { recipe, cycles, outRate };
-        if (outLinks.length > 0 && outRate > 0) {
-          for (const li of outLinks) {
-            const flow = emptyFlow();
-            flow.items.set(recipe.producedItemId, outRate / outLinks.length);
-            setOut(li, flow);
-          }
-        }
-      } else {
-        state = { recipe: null, cycles: 0, outRate: 0 };
-        const total = flowTotal(inflow);
-        if (outLinks.length > 0 && total > 0) {
-          for (const li of outLinks) {
-            const flow = emptyFlow();
-            flow.unknown = Math.min(BELT_RATE, total) / outLinks.length;
-            setOut(li, flow);
-          }
-        }
-      }
-      machineStates.set(i, state);
-      return result;
-    }
-    return result;
-  };
-  for (let iter = 0; iter < 100; iter++) {
-    let maxDelta = 0;
-    const next = links.map(() => emptyFlow());
-    placements.forEach((_, i) => {
-      for (const [li, flow] of computeOutflows(i)) {
-        addFlow(next[li], flow);
-      }
-    });
-    for (let li = 0; li < links.length; li++) {
-      maxDelta = Math.max(maxDelta, Math.abs(flowTotal(next[li]) - flowTotal(linkFlows[li])));
-      linkFlows[li] = next[li];
-    }
-    if (maxDelta < 1e-9) break;
-  }
-  for (const m of machineIdxs) {
-    const f = placements[m].facility;
-    if (inLinksOf(m).length === 0) continue;
-    const candidates = recipesByMachine.get(f.id) ?? [];
-    if (candidates.length === 0) {
-      push("warning", "material", `${label(m)}: \u30EC\u30B7\u30D4\u30C7\u30FC\u30BF\u304C\u306A\u3044\u305F\u3081\u7D20\u6750\u306E\u6574\u5408\u6027\u3092\u691C\u8A3C\u3067\u304D\u307E\u305B\u3093\u3002`, [m]);
-      continue;
-    }
-    const v = viable.get(m) ?? [];
-    const inLinks = inLinksOf(m);
-    const delivered = /* @__PURE__ */ new Set();
-    for (const li of inLinks) for (const item of linkPossible[li]) delivered.add(item);
-    if (v.length === 0) {
-      const itemsText = delivered.size > 0 && delivered.size < ALL_ITEM_IDS.length ? `\uFF08\u5C4A\u3044\u3066\u3044\u308B\u7D20\u6750: ${[...delivered].map((k) => itemName(k)).join("\u30FB")}\uFF09` : "";
-      push("error", "material", `${label(m)}: \u5C4A\u3044\u3066\u3044\u308B\u7D20\u6750\u306B\u5BFE\u5FDC\u3059\u308B\u30EC\u30B7\u30D4\u304C\u3042\u308A\u307E\u305B\u3093${itemsText}\u3002`, [m]);
-      continue;
-    }
-    if (v.length === 1) {
-      const recipe = v[0];
-      for (const g of recipe.ingredients) {
-        const suppliable = inLinks.some((li) => linkPossible[li].size === 0 || linkPossible[li].has(g.itemId));
-        if (!suppliable) {
-          push("error", "material", `${label(m)}: \u7D20\u6750\u300C${itemName(g.itemId)}\u300D\u304C\u5C4A\u3044\u3066\u3044\u307E\u305B\u3093\u3002`, [m]);
-        }
-      }
-    } else {
-      const products = new Set(v.map((r) => r.producedItemId));
-      if (products.size > 1) {
-        push("warning", "material", `${label(m)}: \u63A5\u7D9A\u95A2\u4FC2\u304B\u3089\u306F\u30EC\u30B7\u30D4\u30921\u3064\u306B\u7279\u5B9A\u3067\u304D\u307E\u305B\u3093\uFF08\u5019\u88DC: ${[...products].map((p) => itemName(p)).join("\u30FB")}\uFF09\u3002`, [m]);
-      }
-    }
-  }
-  links.forEach((link, li) => {
-    const kinds = [...linkFlows[li].items.entries()].filter(([, v]) => v > EPS).map(([k]) => k);
-    if (kinds.length >= 2) {
-      push(
-        "error",
-        "material",
-        `${label(link.from)} \u2192 ${label(link.to)} \u306E\u30E9\u30A4\u30F3\u3067\u7D20\u6750\u304C\u6DF7\u3056\u3063\u3066\u3044\u307E\u3059\uFF08${kinds.map((k) => itemName(k)).join("\u30FB")}\uFF09\u3002`,
-        [link.from, link.to]
-      );
-    }
-  });
-  placements.forEach((pf, i) => {
-    if (pf.facility.id !== "Converger") return;
-    const kinds = /* @__PURE__ */ new Set();
-    let fastInputs = 0;
-    for (const li of inLinksOf(i)) {
-      for (const [item, rate] of linkFlows[li].items) {
-        if (rate > EPS) kinds.add(item);
-      }
-      if (flowTotal(linkFlows[li]) >= BELT_RATE - 1e-9) fastInputs++;
-    }
-    if (kinds.size >= 2) {
-      push("error", "material", `${label(i)}: \u5408\u6D41\u5668\u3067\u7570\u306A\u308B\u7D20\u6750\uFF08${[...kinds].map((k) => itemName(k)).join("\u30FB")}\uFF09\u304C\u5408\u6D41\u3057\u3066\u3044\u307E\u3059\u3002`, [i]);
-    }
-    if (fastInputs >= 2) {
-      push("error", "flow", `${label(i)}: \u901F\u3044\u6D41\u308C\uFF080.5\u500B/s\uFF09\u540C\u58EB\u304C\u5408\u6D41\u5668\u3067\u5408\u6D41\u3057\u3066\u3044\u307E\u3059\u3002`, [i]);
-    }
-  });
-  links.forEach((link, li) => {
-    const total = flowTotal(linkFlows[li]);
-    if (total > BELT_RATE + 1e-9) {
-      push(
-        "error",
-        "flow",
-        `${label(link.from)} \u2192 ${label(link.to)} \u306E\u6D41\u91CF\u304C ${Math.round(total * 100) / 100}\u500B/s \u3067\u4E0A\u96500.5\u500B/s\u3092\u8D85\u3048\u3066\u3044\u307E\u3059\u3002`,
-        [link.from, link.to]
-      );
-    }
-  });
-  placements.forEach((pf, i) => {
-    if (!isConveyorFacility(pf.facility) || pf.facility.id === "Splitter") return;
-    if (inLinksOf(i).length === 0 || outLinksOf(i).length > 0) return;
-    const inflow = emptyFlow();
-    for (const li of inLinksOf(i)) addFlow(inflow, linkFlows[li]);
-    if (flowTotal(inflow) > EPS) {
-      push("warning", "flow", `${label(i)}: \u30D9\u30EB\u30C8\u306E\u5148\u304C\u3069\u3053\u306B\u3082\u63A5\u7D9A\u3055\u308C\u3066\u3044\u307E\u305B\u3093\uFF08\u6D41\u308C\u304C\u884C\u304D\u6B62\u307E\u308A\u3067\u3059\uFF09\u3002`, [i]);
-    }
-  });
-  const powerFacilities = placements.map((pf, i) => ({ pf, i })).filter(({ pf }) => isPowerFacility(pf.facility));
-  const isCovered = (targetIdx) => {
-    const t = facilityRect(placements[targetIdx]);
-    return powerFacilities.some(({ pf }) => {
-      if (!("inradius" in pf.facility)) return false;
-      const r = pf.facility.inradius;
-      const dims = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
-      const rx0 = pf.x - r;
-      const ry0 = pf.y - r;
-      const rx1 = pf.x + dims.w - 1 + r;
-      const ry1 = pf.y + dims.h - 1 + r;
-      return t.x <= rx1 && t.x + t.w - 1 >= rx0 && t.y <= ry1 && t.y + t.h - 1 >= ry0;
-    });
-  };
-  placements.forEach((pf, i) => {
-    if (!("powerRequired" in pf.facility) || pf.facility.powerRequired <= 0) return;
-    if (!isCovered(i)) {
-      push("error", "power", `${label(i)}: \u9001\u96FB\u7BC4\u56F2\u5916\u306E\u305F\u3081\u7A3C\u50CD\u3067\u304D\u307E\u305B\u3093\u3002`, [i]);
-    }
-  });
-  const reachableFrom = (starts) => {
-    const seen = new Set(starts);
-    const visitedLinks = /* @__PURE__ */ new Set();
-    const queue = [];
-    for (const s of starts) for (const li of outLinksOf(s)) queue.push(li);
-    while (queue.length > 0) {
-      const li = queue.shift();
-      if (visitedLinks.has(li)) continue;
-      visitedLinks.add(li);
-      const nxt = links[li].to;
-      seen.add(nxt);
-      if (isConveyorFacility(placements[nxt].facility)) {
-        for (const nli of pairedOutLinks(nxt, links[li])) queue.push(nli);
-      } else {
-        for (const nli of outLinksOf(nxt)) queue.push(nli);
-      }
-    }
-    return seen;
-  };
-  const coreIdxs = placements.map((pf, i) => pf.facility.id === "Agreement Core" ? i : -1).filter((i) => i >= 0);
-  const loaderIdxs = placements.map((pf, i) => pf.facility.id === "Depot Loader" ? i : -1).filter((i) => i >= 0);
-  const stashIdxs = placements.map((pf, i) => pf.facility.id === "Protocol Stash" ? i : -1).filter((i) => i >= 0);
-  const certifySelfSustainingLoops = (initialReached) => {
-    const reached = new Set(initialReached);
-    const feedEdges = /* @__PURE__ */ new Map();
-    for (const m of machineIdxs) feedEdges.set(m, new Set(downstream.get(m)?.consumers ?? []));
-    const reach = /* @__PURE__ */ new Map();
-    for (const i of machineIdxs) {
-      const seen = /* @__PURE__ */ new Set();
-      const stack = [...feedEdges.get(i) ?? []];
-      while (stack.length > 0) {
-        const j = stack.pop();
-        if (seen.has(j)) continue;
-        seen.add(j);
-        for (const k of feedEdges.get(j) ?? []) stack.push(k);
-      }
-      reach.set(i, seen);
-    }
-    let seeded = true;
-    while (seeded) {
-      seeded = false;
-      for (const i of machineIdxs) {
-        const scc = machineIdxs.filter((j) => j === i || reach.get(i).has(j) && reach.get(j).has(i));
-        const hasCycle = scc.length > 1 || (feedEdges.get(i)?.has(i) ?? false);
-        if (!hasCycle) continue;
-        if (scc.some((j) => reached.has(j))) continue;
-        const recipes = scc.map((j) => chosenRecipe(j));
-        if (recipes.some((r) => r === null)) continue;
-        const produced = new Set(recipes.map((r) => r.producedItemId));
-        const closed = recipes.every((r) => r.ingredients.every((g) => produced.has(g.itemId)));
-        if (!closed) continue;
-        const fedInternally = scc.every((j) => scc.some((k) => feedEdges.get(k)?.has(j)));
-        if (!fedInternally) continue;
-        for (const j of scc) reached.add(j);
-        for (const j of reachableFrom(scc)) reached.add(j);
-        seeded = true;
-      }
-    }
-    return reached;
-  };
-  if (coreIdxs.length === 0) {
-    push("error", "completion", "\u5354\u7D04\u6838\u5FC3\u304C\u914D\u7F6E\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002", []);
-  } else if (coreIdxs.length > 1) {
-    push("error", "completion", "\u5354\u7D04\u6838\u5FC3\u306F1\u3064\u3060\u3051\u914D\u7F6E\u3057\u3066\u304F\u3060\u3055\u3044\u3002", coreIdxs);
-  }
-  const sources = placements.map((_, i) => i).filter((i) => isSourceFacility(i));
-  if (machineIdxs.length > 0) {
-    const reached = certifySelfSustainingLoops(reachableFrom(sources));
-    if (sources.length === 0 || sources.every((s) => outLinksOf(s).length === 0)) {
-      if (!machineIdxs.every((m) => reached.has(m))) {
-        push("error", "completion", "\u7D20\u6750\u306E\u4F9B\u7D66\u5143\uFF08\u5354\u7D04\u6838\u5FC3\u306E\u51FA\u529B\u307E\u305F\u306F\u5009\u5EAB\u642C\u51FA\u53E3\uFF09\u304C\u63A5\u7D9A\u3055\u308C\u3066\u304A\u3089\u305A\u3001\u7D20\u6750\u304C\u4F9B\u7D66\u3055\u308C\u3066\u3044\u307E\u305B\u3093\u3002", coreIdxs);
-      }
-    } else if (!machineIdxs.some((m) => reached.has(m))) {
-      push("error", "completion", "\u5354\u7D04\u6838\u5FC3\u30FB\u5009\u5EAB\u642C\u51FA\u53E3\u304B\u3089\u306E\u4F9B\u7D66\u304C\u3001\u3069\u306E\u6A5F\u68B0\u306B\u3082\u5C4A\u3044\u3066\u3044\u307E\u305B\u3093\u3002", [...sources]);
-    }
-    const sinks = /* @__PURE__ */ new Set([...coreIdxs, ...stashIdxs, ...loaderIdxs.filter((i) => attachInfo[i]?.status === "attached")]);
-    const anyDelivered = machineIdxs.some((m) => {
-      const reached2 = reachableFrom([m]);
-      return [...sinks].some((s) => s !== m && reached2.has(s));
-    });
-    if (sinks.size > 0 && !anyDelivered) {
-      push("error", "completion", "\u751F\u7523\u7269\u304C\u5354\u7D04\u6838\u5FC3\u306E\u5165\u529B\uFF08\u307E\u305F\u306F\u5009\u5EAB\u642C\u5165\u53E3\u30FB\u5354\u7D04\u8CAF\u8535\u7BB1\uFF09\u307E\u3067\u5C4A\u3044\u3066\u3044\u307E\u305B\u3093\u3002", machineIdxs.slice(0, 1));
-    }
-    const produced = /* @__PURE__ */ new Map();
-    const consumed = /* @__PURE__ */ new Map();
-    for (const m of machineIdxs) {
-      const state = machineStates.get(m);
-      if (!state?.recipe) continue;
-      const entry = produced.get(state.recipe.producedItemId) ?? { rate: 0, producers: [] };
-      entry.rate += state.outRate;
-      entry.producers.push(m);
-      produced.set(state.recipe.producedItemId, entry);
-      for (const g of state.recipe.ingredients) {
-        consumed.set(g.itemId, (consumed.get(g.itemId) ?? 0) + state.cycles * g.count);
-      }
-    }
-    for (const [item, entry] of produced) {
-      const excess = entry.rate - (consumed.get(item) ?? 0);
-      if (excess <= 1e-6) continue;
-      const escaped = entry.producers.some((m) => {
-        const reached2 = reachableFrom([m]);
-        return stashIdxs.some((s) => reached2.has(s)) || [...sinks].some((s) => reached2.has(s));
-      });
-      if (!escaped) {
-        push(
-          "error",
-          "completion",
-          `\u300C${itemName(item)}\u300D\u306E\u4F59\u308A\uFF08\u7D04${Math.round(excess * 60 * 10) / 10}\u500B/\u5206\uFF09\u306E\u9003\u3052\u5148\u304C\u3042\u308A\u307E\u305B\u3093\u3002\u5354\u7D04\u8CAF\u8535\u7BB1\u3078\u63A5\u7D9A\u3057\u3066\u304F\u3060\u3055\u3044\u3002`,
-          entry.producers
-        );
-      }
-    }
-  }
-  return issues;
-}
-function traceItemRoutes(placements, targetItemId, hubPatternId) {
-  const map = new FactoryMap();
-  for (const pf of placements) map.addFacility(pf);
-  const cellIndex = /* @__PURE__ */ new Map();
-  placements.forEach((pf, i) => {
-    const r = facilityRect(pf);
-    for (let dy = 0; dy < r.h; dy++) {
-      for (let dx = 0; dx < r.w; dx++) {
-        const k = `${r.x + dx},${r.y + dy}`;
-        if (!cellIndex.has(k)) cellIndex.set(k, i);
-      }
-    }
-  });
-  const { activeHubs } = hubNetworkState(placements, hubPatternId ?? inferHubPattern(placements));
-  const attachInfo = placements.map((_, i) => depotAttachState(map, placements, i, activeHubs));
-  const isSource = (i) => placements[i].facility.id === "Agreement Core" || placements[i].facility.id === "Depot Unloader" && attachInfo[i]?.status === "attached";
-  const isSink = (i) => placements[i].facility.id === "Agreement Core" || placements[i].facility.id === "Depot Loader" && attachInfo[i]?.status === "attached";
-  const links = [];
-  const inLinks = /* @__PURE__ */ new Map();
-  const outLinks = /* @__PURE__ */ new Map();
-  placements.forEach((pf, i) => {
-    for (const out of map.getOutputs(pf)) {
-      const { nx, ny } = neighborOf(out);
-      const j = cellIndex.get(`${nx},${ny}`);
-      if (j === void 0 || j === i) continue;
-      const inp = map.getInputs(placements[j]).find((p) => p.x === nx && p.y === ny && p.dir === opposite(out.dir));
-      if (!inp) continue;
-      if (!isConveyorFacility(pf.facility) && !isConveyorFacility(placements[j].facility)) continue;
-      const li = links.length;
-      links.push({ from: i, fromPort: out, to: j, toPort: inp });
-      if (!outLinks.has(i)) outLinks.set(i, []);
-      outLinks.get(i).push(li);
-      if (!inLinks.has(j)) inLinks.set(j, []);
-      inLinks.get(j).push(li);
-    }
-  });
-  const inOf = (i) => inLinks.get(i) ?? [];
-  const outOf = (i) => outLinks.get(i) ?? [];
-  const parent = links.map((_, i) => i);
-  const find = (a) => {
-    let root = a;
-    while (parent[root] !== root) root = parent[root];
-    while (parent[a] !== root) {
-      const next = parent[a];
-      parent[a] = root;
-      a = next;
-    }
-    return root;
-  };
-  const union = (a, b) => {
-    const ra = find(a);
-    const rb = find(b);
-    if (ra !== rb) parent[rb] = ra;
-  };
-  placements.forEach((pf, i) => {
-    const f = pf.facility;
-    if (isConveyorFacility(f) && "patterns" in f) {
-      const pattern = f.patterns[pf.conveyorPatternIndex ?? 0] ?? f.patterns[0];
-      for (const c of pattern) {
-        const from = rotateDirection(c.from, pf.rotation);
-        const to = rotateDirection(c.to, pf.rotation);
-        const ins = inOf(i).filter((li) => links[li].toPort.dir === from);
-        const outs = outOf(i).filter((li) => links[li].fromPort.dir === to);
-        for (const a of ins) for (const b of outs) union(a, b);
-      }
-    } else if (f.id === "Protocol Stash") {
-      const all = [...inOf(i), ...outOf(i)];
-      for (let k = 1; k < all.length; k++) union(all[0], all[k]);
-    }
-  });
-  const lineLinks = /* @__PURE__ */ new Map();
-  links.forEach((_, li) => {
-    const root = find(li);
-    if (!lineLinks.has(root)) lineLinks.set(root, []);
-    lineLinks.get(root).push(li);
-  });
-  const linePossible = /* @__PURE__ */ new Map();
-  for (const root of lineLinks.keys()) linePossible.set(root, new Set(ALL_ITEM_IDS));
-  const lineOf = (li) => linePossible.get(find(li));
-  const intersectLine = (li, allowed) => {
-    const set = lineOf(li);
-    let changed = false;
-    for (const item of [...set]) {
-      if (!allowed.has(item)) {
-        set.delete(item);
-        changed = true;
-      }
-    }
-    return changed;
-  };
-  const machineIdxs = placements.map((pf, i) => isMachineFacility(pf.facility) ? i : -1).filter((i) => i >= 0);
-  const viable = /* @__PURE__ */ new Map();
-  for (const m of machineIdxs) {
-    let candidates = recipesByMachine.get(placements[m].facility.id) ?? [];
-    const knownKey = placements[m].recipeKey;
-    if (knownKey) {
-      const known = candidates.filter((r) => recipeKeyOf(r) === knownKey);
-      if (known.length > 0) candidates = known;
-    }
-    viable.set(m, [...candidates]);
-  }
-  if (targetItemId) {
-    const reachesSink = (start) => {
-      const visited = /* @__PURE__ */ new Set();
-      const queue = [...outOf(start)];
-      while (queue.length > 0) {
-        const li = queue.shift();
-        if (visited.has(li)) continue;
-        visited.add(li);
-        const nxt = links[li].to;
-        if (placements[nxt].facility.id === "Protocol Stash" || isSink(nxt)) return true;
-        if (isConveyorFacility(placements[nxt].facility)) queue.push(...outOf(nxt));
-      }
-      return false;
-    };
-    for (const m of machineIdxs) {
-      const forTarget = (viable.get(m) ?? []).filter((r) => r.producedItemId === targetItemId);
-      if (forTarget.length > 0 && reachesSink(m)) viable.set(m, forTarget);
-    }
-  }
-  for (let round = 0; round < 40; round++) {
-    let changed = false;
-    for (const m of machineIdxs) {
-      const recipes = viable.get(m) ?? [];
-      if (recipes.length === 0) continue;
-      const products = new Set(recipes.map((r) => r.producedItemId));
-      const ingredients = /* @__PURE__ */ new Set();
-      for (const r of recipes) for (const g of r.ingredients) ingredients.add(g.itemId);
-      for (const li of outOf(m)) if (intersectLine(li, products)) changed = true;
-      for (const li of inOf(m)) if (intersectLine(li, ingredients)) changed = true;
-    }
-    for (const m of machineIdxs) {
-      const recipes = viable.get(m) ?? [];
-      if (recipes.length <= 1) continue;
-      const inLines = [...new Set(inOf(m).map((li) => lineOf(li)))].filter((s) => s.size > 0);
-      const outLines = [...new Set(outOf(m).map((li) => lineOf(li)))].filter((s) => s.size > 0);
-      const next = recipes.filter((r) => {
-        if (outLines.length > 0 && !outLines.some((s) => s.has(r.producedItemId))) return false;
-        for (const g of r.ingredients) {
-          if (inLines.length > 0 && !inLines.some((s) => s.has(g.itemId))) return false;
-        }
-        return true;
-      });
-      if (next.length > 0 && next.length !== recipes.length) {
-        viable.set(m, next);
-        changed = true;
-      }
-    }
-    if (!changed) break;
-  }
-  const machineProducts = /* @__PURE__ */ new Map();
-  const machineIngredients = /* @__PURE__ */ new Map();
-  for (const m of machineIdxs) {
-    const recipes = viable.get(m) ?? [];
-    machineProducts.set(m, new Set(recipes.map((r) => r.producedItemId)));
-    const ings = /* @__PURE__ */ new Set();
-    for (const r of recipes) for (const g of r.ingredients) ings.add(g.itemId);
-    machineIngredients.set(m, ings);
-  }
-  const routes = /* @__PURE__ */ new Map();
-  const ensureRoute = (item) => {
-    let entry = routes.get(item);
-    if (!entry) {
-      entry = { facilities: /* @__PURE__ */ new Set(), links: [], determined: true };
-      routes.set(item, entry);
-    }
-    return entry;
-  };
-  for (const [root, lis] of lineLinks) {
-    const possible = linePossible.get(root);
-    if (possible.size === 0) continue;
-    const endpoints = /* @__PURE__ */ new Set();
-    for (const li of lis) {
-      endpoints.add(links[li].from);
-      endpoints.add(links[li].to);
-    }
-    for (const item of possible) {
-      const endpointRelevant = [...endpoints].some(
-        (i) => machineProducts.get(i)?.has(item) || machineIngredients.get(i)?.has(item) || placements[i].facility.id === "Protocol Stash"
-      );
-      if (possible.size > 1 && !endpointRelevant) continue;
-      const entry = ensureRoute(item);
-      if (possible.size > 1) entry.determined = false;
-      for (const li of lis) {
-        entry.facilities.add(links[li].from);
-        entry.facilities.add(links[li].to);
-        entry.links.push({
-          from: links[li].from,
-          to: links[li].to,
-          fromX: links[li].fromPort.x,
-          fromY: links[li].fromPort.y,
-          toX: links[li].toPort.x,
-          toY: links[li].toPort.y
-        });
-      }
-    }
-  }
-  for (const m of machineIdxs) {
-    for (const item of machineProducts.get(m) ?? []) ensureRoute(item).facilities.add(m);
-    for (const item of machineIngredients.get(m) ?? []) ensureRoute(item).facilities.add(m);
-  }
-  for (const [item, route] of routes) {
-    routes.set(item, {
-      itemId: item,
-      facilities: [...route.facilities].sort((a, b) => a - b),
-      links: route.links,
-      determined: route.determined
-    });
-  }
-  const facilityItems = /* @__PURE__ */ new Map();
-  const addFacilityItem = (i, item) => {
-    const list = facilityItems.get(i) ?? [];
-    if (!list.includes(item)) list.push(item);
-    facilityItems.set(i, list);
-  };
-  for (const m of machineIdxs) {
-    for (const item of machineProducts.get(m) ?? []) addFacilityItem(m, item);
-    for (const item of machineIngredients.get(m) ?? []) addFacilityItem(m, item);
-  }
-  placements.forEach((pf, i) => {
-    if (isMachineFacility(pf.facility) || isPowerFacility(pf.facility)) return;
-    const lineSets = [...new Set([...inOf(i), ...outOf(i)].map((li) => lineOf(li)))].filter((s) => s.size > 0).sort((a, b) => a.size - b.size);
-    for (const set of lineSets) {
-      if (set.size > 4) continue;
-      for (const item of set) addFacilityItem(i, item);
-    }
-  });
-  return { routes, facilityItems };
 }
 
 // src/renderer.ts

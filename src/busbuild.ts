@@ -45,6 +45,7 @@ import type { ConnectionRecord, LayoutResult, MachineInstance } from "./layout";
 import { getRotatedDimensions, rotateDirection, rotatePort } from "./utils";
 import { hubPattern, type HubPatternId } from "./hub";
 import { auditLayout } from "./audit";
+import { summarizePlacements } from "./manual";
 
 const DELTA: Record<Direction, { dx: number; dy: number }> = {
 	top: { dx: 0, dy: -1 },
@@ -309,7 +310,19 @@ export interface BusVariant {
 	/** 高密度B帯ピッチの追加分 */
 	denseBPitchBonus?: number;
 	/** 帯ごとの横ずらし。縦チャネルの列位置を帯ごとにずらす */
-	bandShift?: { steel?: number; denseB?: number; denseA?: number; plant?: number };
+	bandShift?: { steel?: number; denseB?: number; denseA?: number; plant?: number; pack?: number };
+	/**
+	 * 折り返し配置: 部品帯以降の下半分を右列へ移し、縦に長い帯配置を
+	 * 2列に折る。小さい固定サイズマップ (その他40・景玉谷/首礎50)
+	 * では帯配置の高さが一辺を超えて完成しないため、幅と引き換えに
+	 * 高さを半分にする候補として使う。
+	 */
+	fold?: boolean;
+	/** 折る位置。0=部品帯以降、1=鋼帯以降を右列へ移す */
+	foldSplit?: number;
+	/** 協約核心の位置ずらし (折り返し候補で核心の置き場を振る) */
+	coreShiftX?: number;
+	coreShiftY?: number;
 	/** 候補探索用の高速評価。剥がし再配線の上限を下げて1候補を速く判定する */
 	fastEval?: boolean;
 	/** 交渉型交差ほどき (Phase D) の反復数。0で無効 */
@@ -337,6 +350,10 @@ export class BusBuilder {
 	private pylonCells = new Set<number>();
 	/** 固定ハブ (左辺の内側深さ2+搬出口1) を避けるための機械帯のxオフセット */
 	private offsetX = 0;
+	/** 折り返し配置の下半分のずれ (fold候補でのみ有効) */
+	private foldDx = 0;
+	private foldDy = 0;
+	private foldLower = false;
 	/* 配線グリッド (setupGridで初期化) */
 	private solidBBox = { minX: 0, minY: 0, maxX: 0, maxY: 0 };
 	private gridMinX = 0;
@@ -426,9 +443,11 @@ export class BusBuilder {
 	/** 帯配置: count台を pitch間隔で横に並べる */
 	private band(item: ItemId, start: number, count: number, x0: number, pitch: number, y: number, rotation: Rotation = 0): void {
 		const list = this.group(item);
+		const dx = this.foldLower ? this.foldDx : 0;
+		const dy = this.foldLower ? this.foldDy : 0;
 		for (let i = 0; i < count; i++) {
 			const inst = list[start + i];
-			if (inst) this.placeInstance(inst, this.offsetX + x0 + i * pitch, y, rotation);
+			if (inst) this.placeInstance(inst, this.offsetX + dx + x0 + i * pitch, y + dy, rotation);
 		}
 	}
 
@@ -472,9 +491,12 @@ export class BusBuilder {
 		for (let x = -6; x < right; x += DEPOT_BUS_SECTION.w) {
 			this.placeFacility(DEPOT_BUS_SECTION, x, -out, 0);
 		}
-		// 左辺: 角の下 (y=depth) から下端まで
-		for (let y = depth; y < bottom; y += DEPOT_BUS_SECTION.w) {
-			this.placeFacility(DEPOT_BUS_SECTION, -out, y, 90);
+		// 左辺: 角の下 (y=depth) から下端まで (左辺があるパターンだけ。
+		// 四号谷地・その他は上辺のみで、左辺に部品は無い)
+		if (hubPattern(this.patternId).edges.includes("left")) {
+			for (let y = depth; y < bottom; y += DEPOT_BUS_SECTION.w) {
+				this.placeFacility(DEPOT_BUS_SECTION, -out, y, 90);
+			}
 		}
 		const sources: PortPoint[] = [];
 		topUnloaders.forEach((u, i) => {
@@ -1013,12 +1035,24 @@ export class BusBuilder {
 			minX = Math.min(minX, pf.x); minY = Math.min(minY, pf.y);
 			maxX = Math.max(maxX, pf.x + w - 1); maxY = Math.max(maxY, pf.y + h - 1);
 		}
-		// 固定ハブの範囲外の半分は設置範囲に数えない。外接は範囲内
-		// (x>=0, y>=0) の部分だけで測る。
-		const side = hubPattern(this.patternId).areaSide ?? Infinity;
-		this.solidBBox = this.fixedHub
-			? { minX: Math.max(minX, 0), minY: Math.max(minY, 0), maxX: Math.min(maxX, side - 1), maxY: Math.min(maxY, side - 1) }
-			: { minX, minY, maxX, maxY };
+		// 内容の外接。固定ハブ部品は辺いっぱいに敷かれた常設障害物で
+		// ラインの内容ではないため数えない (placementSize と同じ定義)。
+		// 部品まで数えると外接がマップ全域になり、内容の外側の余白へ
+		// ベルトを回しても外側コストが一切効かず、分離した大外の
+		// ベルトが外周内面積を数百マス膨らませる。評価基準はマップ
+		// サイズではなく外周面積なので、余白は無料の配線資源ではない。
+		if (this.fixedHub) {
+			let cMinX = Infinity, cMinY = Infinity, cMaxX = -Infinity, cMaxY = -Infinity;
+			for (const pf of this.facilities) {
+				if (pf.facility.id === "Depot Bus Section") continue;
+				const { w, h } = getRotatedDimensions(pf.facility.w, pf.facility.h, pf.rotation);
+				cMinX = Math.min(cMinX, pf.x); cMinY = Math.min(cMinY, pf.y);
+				cMaxX = Math.max(cMaxX, pf.x + w - 1); cMaxY = Math.max(cMaxY, pf.y + h - 1);
+			}
+			this.solidBBox = { minX: Math.max(cMinX, 0), minY: Math.max(cMinY, 0), maxX: cMaxX, maxY: cMaxY };
+		} else {
+			this.solidBBox = { minX, minY, maxX, maxY };
+		}
 		const margin = 3;
 		this.gridMinX = minX - margin;
 		this.gridMinY = minY - margin;
@@ -1095,14 +1129,17 @@ export class BusBuilder {
 				const y = this.gridMinY + gy;
 				const idx = gy * this.gridW + gx;
 				const outSteps = Math.max(bb.minX - x, x - bb.maxX, bb.minY - y, y - bb.maxY, 0);
-				const outside = outSteps > 0 ? 2.5 + outSteps * 0.8 : 0;
+				const outside = outSteps > 0
+					? this.fixedHub ? 1.2 + outSteps * 0.4 : 2.5 + outSteps * 0.8
+					: 0;
 				const dist = this.distGrid[idx]!;
-				// 固定サイズのマップでは外接はマップ寸法で決まり、内容の
-				// 外側の余白へ回っても面積は増えない。余白は配線資源なので、
-				// 距離ペナルティに上限を付けて余白の縦幹線を使えるようにする
-				// (上限なしだと余白中央が1セル7超の罰金で事実上封鎖される)。
+				// 固体から離れたセルほど外周を膨らませる。固定ハブでは
+				// 内容外接の外側コストが別に効くため距離ペナルティには
+				// 上限を付け、余白の縦幹線自体は封鎖しない。ただし
+				// マップサイズではなく外周面積が評価基準なので、上限で
+				// 余白を無料にはしない (外側コストと併せて効かせる)。
 				const distPenalty = dist > 3
-					? Math.min((dist - 3) * 0.6, this.fixedHub && hubPattern(this.patternId).areaSide !== null ? 1.2 : Infinity)
+					? Math.min((dist - 3) * 0.6, this.fixedHub ? 1.2 : Infinity)
 					: 0;
 				this.outsideCost[idx] = outside + distPenalty;
 				const channelBias = 0.9;
@@ -2211,26 +2248,29 @@ export class BusBuilder {
 		// 上辺ハブの内側深さが浅い分だけ上へ詰める。topGap は上辺
 		// ハブの搬出口列と最上段帯の間の横引きチャネル (通常1行) を
 		// 広げる候補用で、帯全体をその分だけ下へずらす。
-		const yPowderA = (this.fixedHub && large ? 4 : 6) + this.variant.topGap;
+		const fold = this.variant.fold === true;
+		// 折り返し候補は帯間チャネルを1行に詰める (2列に折っても
+		// 通常のチャネル幅では高さが一辺を超えるため)
+		const yPowderA = (fold || (this.fixedHub && large) ? 4 : 6) + this.variant.topGap;
 		const channel = this.variant.channelBonus ?? {};
 		const powderRows = this.variant.powderPerRow
 			? Math.ceil(n(r.powderA) / Math.max(1, Math.min(Math.floor(width / machineOf(r.powderA).w), this.variant.powderPerRow)))
 			: 1;
-		const yDenseA = yPowderA + machineOf(r.powderA).h + 1 + (this.fixedHub && large ? 1 : 2) + this.variant.gapBonus + (channel.denseA ?? 0)
+		const yDenseA = yPowderA + machineOf(r.powderA).h + 1 + (fold ? 0 : this.fixedHub && large ? 1 : 2) + this.variant.gapBonus + (channel.denseA ?? 0)
 			+ (powderRows - 1) * (machineOf(r.powderA).h + 1);
 		const ySeedU = yDenseA + machineOf(r.denseA).h + 1;
 		const yPlantU = ySeedU + machineOf(r.seed).h + 1;
 		const ySteel = yPlantU + machineOf(r.plant).h + 1;
 		const yPart = ySteel + machineOf(r.steel).h + 1;
-		const yPack = yPart + machineOf(r.part).h + (this.fixedHub && large ? 3 : 2) + this.variant.gapBonus + (channel.pack ?? 0);
+		const yPack = yPart + machineOf(r.part).h + (fold ? 1 : this.fixedHub && large ? 3 : 2) + this.variant.gapBonus + (channel.pack ?? 0);
 		const ySeedL = yPack - 1;
 		const yPlantL = ySeedL + machineOf(r.seed).h + 1;
 		// 下部植物ループが無い候補では、その帯の高さを詰める
 		const hasLowerLoop = n(r.plant) - plantU > 0;
 		const yDenseB = (hasLowerLoop
-			? yPlantL + machineOf(r.plant).h + 2 + this.variant.gapBonus
-			: yPack + machineOf(r.target).h + 2 + this.variant.gapBonus) + (channel.denseB ?? 0);
-		const yPowderB = yDenseB + machineOf(r.denseB).h + 3 + this.variant.gapBonus + (channel.powderB ?? 0);
+			? yPlantL + machineOf(r.plant).h + (fold ? 1 : 2) + this.variant.gapBonus
+			: yPack + machineOf(r.target).h + (fold ? 1 : 2) + this.variant.gapBonus) + (channel.denseB ?? 0);
+		const yPowderB = yDenseB + machineOf(r.denseB).h + (fold ? 1 : 3) + this.variant.gapBonus + (channel.powderB ?? 0);
 		const yMidB = yPowderB + machineOf(r.powderB).h + 1;
 		// ピッチは内容幅へ収まる値とチャネル上限 (9) の小さい方
 		const fitPitch = (count: number, machineW: number, x0: number, cap: number) =>
@@ -2255,27 +2295,50 @@ export class BusBuilder {
 		// (核心ポートは原料B供給に使うため下部が近い)。
 		const coreSide = hubPattern(this.patternId).areaSide;
 		const coreCorner = spread > 0 && this.fixedHub && coreSide !== null;
-		const coreDx = coreCorner ? coreSide - 9 - 6 : large ? width - 6 : width - 3;
-		const coreY = coreCorner ? coreSide - 9 : large ? yDenseB : ySeedU;
+		// 折り返し: 部品帯以降を右列へ移す。下半分の最上段 (部品帯) を
+		// 上半分の最上段 (粉末A帯) の高さに合わせ、核心は左列の下
+		// (鋼帯の下の空き) に置く。
+		this.foldDx = fold ? width + 2 : 0;
+		this.foldDy = fold ? yPowderA - (this.variant.foldSplit === 1 ? ySteel : yPart) : 0;
+		this.foldLower = false;
+		const coreDx = fold
+			? Math.max(0, width - 9) + (this.variant.coreShiftX ?? 0)
+			: coreCorner ? coreSide - 9 - 6 : large ? width - 6 : width - 3;
+		const coreY = fold
+			? (this.variant.foldSplit === 1 ? ySteel : ySteel + machineOf(r.steel).h + 1) + (this.variant.coreShiftY ?? 0)
+			: coreCorner ? coreSide - 9 : large ? yDenseB : ySeedU;
 		if (this.fixedHub) {
-			// L字固定ハブ: 上辺で原料A、左辺で原料B (+大規模は核心ポート併用)。
-			// 搬出口は原料レーン数分で、原料B側は予備2個を足す (未接続分は
-			// 生成後に除去される)。
-			this.offsetX = 6;
-			const topCount = large ? lanesA - 1 : lanesA;
-			const top = Array.from({ length: topCount }, () => ({ item: r.rawA }));
+			// 固定ハブ: 左辺があるパターン (中枢) は上辺で原料A、左辺で
+			// 原料B。上辺のみのパターン (四号谷地・その他) は原料A/Bとも
+			// 上辺搬出口と核心ポートで賄う。搬出口は原料レーン数分で、
+			// 原料B側は予備2個を足す (未接続分は生成後に除去される)。
+			const hasLeft = hubPattern(this.patternId).edges.includes("left");
+			this.offsetX = hasLeft ? 6 : 2;
+			const side = hubPattern(this.patternId).areaSide;
+			const topStart = (large ? this.offsetX : 2) + (this.variant.topShift ?? 0);
+			// 上辺に並べられる搬出口数は辺の長さで頭打ちする。収まらない
+			// 分は核心ポートで賄い、それでも足りない規模は供給スロット
+			// 不足として完成しない (辺の外へ搬出口を置かない)。
+			const topCap = side === null ? Infinity : Math.max(0, Math.floor((side - topStart) / DEPOT_UNLOADER.w));
+			const top: { item: ItemId }[] = hasLeft
+				? Array.from({ length: Math.min(topCap, large ? lanesA - 1 : lanesA) }, () => ({ item: r.rawA }))
+				: [
+						...Array.from({ length: lanesA }, () => ({ item: r.rawA })),
+						...Array.from({ length: lanesB + 2 }, () => ({ item: r.rawB })),
+					].slice(0, topCap);
 			const left: { y: number; item: ItemId }[] = [];
-			if (large) left.push({ y: 3, item: r.rawA });
-			const leftStartY = (large ? ySteel - 3 : yPlantL + 1) + (this.variant.leftShift ?? 0);
-			for (let i = 0; i < lanesB + 2; i++) left.push({ y: leftStartY + i * 3, item: r.rawB });
+			if (hasLeft) {
+				if (large) left.push({ y: 3, item: r.rawA });
+				const leftStartY = (large ? ySteel - 3 : yPlantL + 1) + (this.variant.leftShift ?? 0);
+				for (let i = 0; i < lanesB + 2; i++) left.push({ y: leftStartY + i * 3, item: r.rawB });
+			}
 			// 固定ハブはマップ固定サイズの辺いっぱいに常設で、ラインの
 			// 内容幅では決まらない。辺の端から端まで置くのが実機の形で、
 			// 内容が辺より狭い分はマップ内の余白として配線に使える。
-			const side = hubPattern(this.patternId).areaSide;
 			const hubRight = side ?? this.offsetX + width + (large ? 14 : 6);
 			const hubBottom = side ?? (large ? yMidB + 4 : Math.max(yMidB + 9, 74));
-			sources.push(...this.fixedHubL(hubRight, hubBottom, top, left, (large ? this.offsetX : 2) + (this.variant.topShift ?? 0)));
-			if (large) {
+			sources.push(...this.fixedHubL(hubRight, hubBottom, top, left, topStart));
+			if (large || !hasLeft) {
 				const cx = this.offsetX + coreDx;
 				for (const dy of [1, 4, 7]) {
 					sources.push({ x: cx, y: coreY + dy, dir: "left" });
@@ -2361,11 +2424,17 @@ export class BusBuilder {
 		this.band(r.seed, 0, seedU, 0, pitchSeed, ySeedU);
 		this.band(r.plant, 0, plantU, this.variant.bandShift?.plant ?? 0, pitchPlant, yPlantU);
 		// 鋼 → 部品 → 製品 (縦直接)。貯蔵箱は製品機械1台に1箱
+		// 折り返し候補では折る位置以降が右列 (下半分) になる
+		if (fold && this.variant.foldSplit === 1) this.foldLower = true;
 		this.band(r.steel, 0, n(r.steel), 3 + (this.variant.bandShift?.steel ?? 0), pitchSteel, ySteel);
+		this.foldLower = fold;
 		this.band(r.part, 0, n(r.part), 3 + (this.variant.bandShift?.steel ?? 0), pitchSteel, yPart);
 		for (let u = 0; u < n(r.target); u++) {
-			this.band(r.target, u, 1, u * pitchPack + 6, 6, yPack);
-			const stash = { x: this.offsetX + u * pitchPack + 12, y: yPack };
+			this.band(r.target, u, 1, u * pitchPack + 6 + (this.variant.bandShift?.pack ?? 0), 6, yPack);
+			const stash = {
+				x: this.offsetX + (fold ? this.foldDx : 0) + u * pitchPack + 12 + (this.variant.bandShift?.pack ?? 0),
+				y: yPack + (fold ? this.foldDy : 0),
+			};
 			this.stashPos.push(stash);
 			this.placeFacility(PROTOCOL_STASH, stash.x, stash.y);
 		}
@@ -2651,9 +2720,6 @@ export class BusBuilder {
  */
 export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "wuling-city-free"): LayoutResult | null {
 	if (!isBusPlan(plan)) return null;
-	// サブ協約核心はハブ1辺のみで、この幹線方式のL字前提 (上+左) が
-	// 成立しない。L字のまま出さず、汎用経路 (上辺のみ供給) へ落とす。
-	if (hubPattern(patternId).placement === "fixed-perimeter" && hubPattern(patternId).edges.length < 2) return null;
 	const fixed = hubPattern(patternId).placement === "fixed-perimeter";
 	const large = plan.totalMachines > 40;
 	const primaryFlex = fixed && large;
@@ -2713,6 +2779,30 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 		{ ...base, flex: !primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1 },
 		{ ...base, flex: primaryFlex, splitShift: 1, gapBonus: 1, assignQuad: 0, seed: 1, topGap: 1 },
 	];
+	// 折り返し候補: 小さいマップ (一辺50以下) では帯配置の高さが
+	// 一辺を超えるため、下半分を右列へ折る候補を追加する。通常候補で
+	// 完成する規模では定義順で先に完成が確保されるため影響しない。
+	{
+		const sideF = hubPattern(patternId).areaSide;
+		if (sideF !== null && sideF <= 50) {
+			for (const flex of [true, false]) {
+				for (const p of [
+					{ foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 } },
+					{ foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -6, bandShift: { steel: 1 }, seed: 1 },
+					{ foldSplit: 1, channelBonus: { pack: 1, powderB: 1 } },
+					{ channelBonus: { pack: 1, powderB: 1 } },
+					{},
+					{ assignQuad: 0 },
+					{ plantPitch: 7, assignQuad: 0 },
+					{ splitShift: -1, assignQuad: 0 },
+					{ seed: 1, assignQuad: 0 },
+					{ topGap: 1, assignQuad: 0 },
+				] as Partial<BusVariant>[]) {
+					candidates.push({ ...base, flex, fold: true, ...p });
+				}
+			}
+		}
+	}
 	// 監査は違反0の候補の完成確認にだけ先に行う。違反のある候補の
 	// 監査件数は「全候補が失敗したときの最良選び」にしか使わないため、
 	// その場合に限って後からまとめて数える (選ばれる候補は不変)。
@@ -2731,8 +2821,21 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	const ordered = candidates
 		.map((variant, i) => { const size = new BusBuilder(plan, patternId, variant).placementSize(); return { variant, i, area: size.w * size.h, size }; })
 		.sort((a, b) => a.area - b.area || a.i - b.i);
+	// 固定サイズのマップで、定義済み候補の配置がどれも一辺に収まら
+	// ない場合は幹線方式では完成しない (帯配置の高さが一辺を超える
+	// 小さいマップなど)。候補探索を回しても収まらないため、汎用
+	// 経路へ即座に落とす。探索を回すと完成しないまま数十秒かかり、
+	// フォールバックへ届く前に時間切れに見える。
+	{
+		const side0 = hubPattern(patternId).areaSide;
+		if (fixed && side0 !== null && ordered.every((e) => e.size.w > side0 || e.size.h > side0)) return null;
+	}
 	const allSuccesses: { result: LayoutResult; variant: BusVariant }[] = [];
 	const bridgesOf = (r: LayoutResult) => r.facilities.filter((f) => f.facility.id === "Belt Bridge").length;
+	// 候補比較の物差しは外周内面積。固定ハブでは外接がマップ寸法で
+	// 一定になるため、外接面積で比べると分離した大外ベルトが囲う
+	// 空きが無料になってしまう。
+	const hullOf = (r: LayoutResult) => summarizePlacements(r.facilities).hullArea;
 	const bestArea = () => Math.min(...allSuccesses.map((e) => e.result.width * e.result.height));
 	let builds = 0;
 	interface TriedEntry { variant: BusVariant; result: LayoutResult; score: number }
@@ -2752,6 +2855,10 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			denseBPitchBonus: effective.denseBPitchBonus ?? 0,
 			channelBonus: effective.channelBonus ?? {},
 			bandShift: effective.bandShift ?? {},
+			fold: effective.fold ?? false,
+			foldSplit: effective.foldSplit ?? 0,
+			coreShiftX: effective.coreShiftX ?? 0,
+			coreShiftY: effective.coreShiftY ?? 0,
 		});
 		if (!force && tried.has(key)) return false;
 		tried.add(key);
@@ -2773,7 +2880,7 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	const fitting = side === null || !fixed ? [] : ordered.filter((e) => e.size.w <= side && e.size.h <= side);
 	const stage1 = fitting.length > 0 ? [...fitting].sort((a, b) => a.i - b.i).map((e) => e.variant) : candidates;
 	for (const variant of stage1) {
-		if (stage1 !== candidates && builds >= 16) break;
+		if (stage1 !== candidates && builds >= (side !== null && side <= 50 ? 8 : 16)) break;
 		if (tryVariant({ ...variant, crossShare: false })) {
 			tryVariant({ ...variant, crossShare: true });
 			break;
@@ -2822,10 +2929,14 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			["topShift", [-6, -3, 0, 3, 6, 9]],
 			["steelPitchBonus", [-1, 0, 1]],
 			["denseBPitchBonus", [0, 1]],
-			["channelBonus", [{}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { denseA: 1, denseB: 1 }, { denseA: 1, pack: 1 }, { pack: 1, powderB: 1 }]],
+			["channelBonus", [{}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { denseA: 1, denseB: 1 }, { denseA: 1, pack: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, denseB: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]],
 			["distAsc", [false, true]],
 			["powderPerRow", [undefined, 10, 12]],
-			["bandShift", [{}, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }]],
+			["bandShift", [{}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }, { steel: 1, pack: -2 }, { steel: 1, pack: 2 }]],
+			["fold", [false, true]],
+			["foldSplit", [0, 1]],
+			["coreShiftX", [-9, -6, -3, 0]],
+			["coreShiftY", [-2, 0, 2]],
 		];
 		// 決定的な疑似乱数 (プラン規模で種を決め、再現性を保つ)
 		let rngState = (plan.totalMachines * 2654435761 + Math.round(plan.requestedRate * 60000)) >>> 0;
@@ -2838,7 +2949,9 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			const size = new BusBuilder(plan, patternId, variant).placementSize();
 			return size.w <= side && size.h <= side;
 		};
-		const maxBuilds = builds + 220;
+		// 小さい固定マップでは1候補の配線が重く、220候補だと
+		// フォールバックへ届く前に数分かかる。候補数を絞る。
+		const maxBuilds = builds + (side !== null && side <= 50 ? 140 : 220);
 		// 高速評価で惜しい候補 (違反1以下) は通常評価で確認する。
 		// 高速評価の剥がし上限で完成を取りこぼさないため。
 		const trySearch = (variant: BusVariant): boolean => {
@@ -2875,7 +2988,11 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			channelBonus: pick([{}, {}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }]),
 			distAsc: pick([false, true]),
 			powderPerRow: pick([undefined, undefined, undefined, 10, 12]),
-			bandShift: pick([{}, {}, {}, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }]),
+			bandShift: pick([{}, {}, {}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }]),
+			// 小さいマップでは折り返し候補しか一辺に収まらない
+			fold: side !== null && side <= 50 ? true : undefined,
+			foldSplit: pick([0, 1]),
+			coreShiftX: pick([-9, -6, -3, 0]),
 		});
 		// 最前段: 主要軸の構造化グリッド。完成候補は分割・植物粉末位置・
 		// 割当て係数・高密度ピッチ・内容幅の組合せで決まることが多く、
@@ -2898,7 +3015,8 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			}
 		}
 		const randomBudget = builds + 60;
-		while (allSuccesses.length === 0 && builds < randomBudget) {
+		let randomAttempts = 0;
+		while (allSuccesses.length === 0 && builds < randomBudget && randomAttempts++ < 500) {
 			const variant = randomVariant();
 			if (!fits(variant)) continue;
 			if (trySearch(variant)) break;
@@ -2952,7 +3070,9 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	}
 	if (allSuccesses.length > 0) {
 		allSuccesses.sort((a, b) =>
-			a.result.width * a.result.height - b.result.width * b.result.height || bridgesOf(a.result) - bridgesOf(b.result));
+			a.result.width * a.result.height - b.result.width * b.result.height ||
+			hullOf(a.result) - hullOf(b.result) ||
+			bridgesOf(a.result) - bridgesOf(b.result));
 		const best = allSuccesses[0]!;
 		// 採用候補だけ、交渉型の交差ほどき (Phase D) を有効にして
 		// 再ビルドする。面積が増えず監査0でブリッジが減る場合だけ

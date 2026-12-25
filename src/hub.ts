@@ -160,21 +160,23 @@ export function completeFixedHub(
 		}
 		kept.push(pf);
 	}
-	// 端から端まで: 部品長8で外接を覆い切るまで並べる (端数は部品1個分
-	// はみ出すのが実機の部品単位であり、外接もその分だけ広がる)
+	// 端から端まで: 部品長8で辺を覆い切るまで並べる。最後の部品が
+	// マップ一辺を越えてはみ出す分は範囲外であり、外接には数えない
+	// (内容自体が一辺を超える場合はその分だけ外接に残る)。
 	const sections: PlacedFacility[] = [];
 	let newWidth = width;
 	let newHeight = height;
+	const side = pat.areaSide ?? Infinity;
 	if (pat.edges.includes("top")) {
 		for (let x = -6; x < width; x += DEPOT_BUS_SECTION.w) {
 			sections.push({ facility: DEPOT_BUS_SECTION, x, y: -out, rotation: 0 });
-			newWidth = Math.max(newWidth, x + DEPOT_BUS_SECTION.w);
+			newWidth = Math.max(newWidth, Math.min(x + DEPOT_BUS_SECTION.w, Math.max(width, side)));
 		}
 	}
 	if (pat.edges.includes("left")) {
 		for (let y = depth; y < height; y += DEPOT_BUS_SECTION.w) {
 			sections.push({ facility: DEPOT_BUS_SECTION, x: -out, y, rotation: 90 });
-			newHeight = Math.max(newHeight, y + DEPOT_BUS_SECTION.w);
+			newHeight = Math.max(newHeight, Math.min(y + DEPOT_BUS_SECTION.w, Math.max(height, side)));
 		}
 	}
 	const occupied = new Set<string>();
