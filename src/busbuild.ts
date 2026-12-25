@@ -297,6 +297,12 @@ export interface BusVariant {
 	spreadBonus?: number;
 	/** 栽培帯の目標ピッチ。狭くすると内容幅が縮み、固定サイズに収まりやすくなる */
 	plantPitch?: number;
+	/** 植物粉末機の行ずらし。高密度帯の隙間から上下へ寄せて出入口の詰まりを変える */
+	ppRowShift?: number;
+	/** 配線コストの摂動 (曲がり・共有・競合価格)。詰まった配置で経路の寄せ方を変える */
+	turnCost?: number;
+	shareCost?: number;
+	presentPenalty?: number;
 	/** 左辺搬出口列の開始位置ずらし (原料B供給の縦トランク位置を変える) */
 	leftShift?: number;
 	/** 帯間チャネルごとの追加高さ。飽和している帯間だけ広げる */
@@ -402,6 +408,8 @@ export class BusBuilder {
 
 	constructor(private plan: ProductionPlan, private patternId: HubPatternId = "wuling-city-free", private variant: BusVariant = { flex: false, widthBonus: 0, gapBonus: 0, distAsc: false, ppShift: 0, densePitchBonus: 0, seed: 0, assignQuad: 2, splitShift: 0, topGap: 0, crossShare: false }) {
 		this.roles = deriveBusRoles(plan)!;
+		if (variant.turnCost !== undefined) this.turnCost = variant.turnCost;
+		if (variant.shareCost !== undefined) this.shareCost = variant.shareCost;
 		for (const rp of plan.recipes) {
 			const m = getMachine(rp.recipe.machineId);
 			for (let i = 0; i < rp.count; i++) {
@@ -1689,7 +1697,7 @@ export class BusBuilder {
 			failed = [...best.failed];
 
 			/* ---- Phase B: 失敗レーンの剥がし再配線 ---- */
-			this.presentPenalty = 8;
+			this.presentPenalty = this.variant.presentPenalty ?? 8;
 			// 停滞上限は候補探索全体の時間との兼ね合い。最良状態が
 			// 40回更新されなければ、その候補は諦めて次の候補へ移る方が
 			// 同じ時間で完成に届きやすい (実測: 結果不変で失敗候補が
@@ -2477,7 +2485,7 @@ export class BusBuilder {
 			const ideals = Array.from({ length: ppU }, (_, i) =>
 				Math.round((pitchDenseA * 2) / 3) + this.variant.ppShift + i * Math.round(width / Math.max(1, ppU)));
 			const xs = gapPlace(1, pitchDenseA, n(r.denseA), machineOf(r.denseA).w, ideals);
-			xs.forEach((x, i) => this.band(r.plantPowder, i, 1, x, 6, yDenseA + (large ? 3 : 4), 180));
+			xs.forEach((x, i) => this.band(r.plantPowder, i, 1, x, 6, yDenseA + (large ? 3 : 4) + (this.variant.ppRowShift ?? 0), 180));
 		}
 		// 採種 (上) → 栽培 (下)
 		this.band(r.seed, 0, seedU, 0, pitchSeed, ySeedU);
@@ -2534,7 +2542,7 @@ export class BusBuilder {
 			const lower = n(r.plantPowder) - ppU;
 			const ideals = Array.from({ length: lower }, (_, i) => Math.floor(width / 4) + this.variant.ppShift + i * 2 * pitchDenseB);
 			const xs = gapPlace(0, pitchDenseB, n(r.denseB), machineOf(r.denseB).w, ideals);
-			xs.forEach((x, i) => this.band(r.plantPowder, ppU + i, 1, x, 9, yDenseB + 3));
+			xs.forEach((x, i) => this.band(r.plantPowder, ppU + i, 1, x, 9, yDenseB + 3 + (this.variant.ppRowShift ?? 0)));
 		}
 		// 粉末B・中間Bは2台1組で並べる。最後の組は核心・右端を避けて寄せる
 		const groups = Math.ceil(n(r.powderB) / 2);
@@ -2847,6 +2855,12 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 		if (sideF !== null && sideF <= 50) {
 			for (const flex of [true, false]) {
 				for (const p of [
+					// 固定辺の小さいマップ向け: 列間チャネル1・包装/高密度B帯ずらし・
+					// 植物粉末位置の組合せ。自由配置では従来候補の順序を変えない。
+					...(fixed ? [
+						{ supplySpread: true, foldGap: 1, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -6, bandShift: { pack: 2, denseB: 2 }, ppShift: 4, assignQuad: 0, distAsc: true, seed: 2 },
+						{ supplySpread: true, foldGap: 1, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 }, ppRowShift: -2 },
+					] as Partial<BusVariant>[] : []),
 					{ supplySpread: true, foldGap: 2, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 } },
 					{ supplySpread: true, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -6, bandShift: { steel: 1 }, seed: 1 },
 					{ foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 } },
@@ -2923,6 +2937,10 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			supplySpread: effective.supplySpread ?? false,
 			coreShiftX: effective.coreShiftX ?? 0,
 			coreShiftY: effective.coreShiftY ?? 0,
+			ppRowShift: effective.ppRowShift ?? 0,
+			turnCost: effective.turnCost ?? 0.3,
+			shareCost: effective.shareCost ?? 0.4,
+			presentPenalty: effective.presentPenalty ?? 8,
 		});
 		if (!force && tried.has(key)) return false;
 		tried.add(key);
@@ -2976,11 +2994,14 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	 * 決め、時間予算には依存しない。完成する規模では一切走らない
 	 * ため、既存の完成配置は変わらない。 */
 	if (allSuccesses.length === 0 && triedEntries.length > 0) {
+		// 軸の拡張は固定辺の小さいマップだけに効かせる。他の規模では
+		// 探索で見つかる完成候補の順序が変わり、ブリッジ数が悪化しうる。
+		const smallFixed = fixed && side !== null && side <= 50;
 		const axes: [keyof BusVariant, unknown[]][] = [
 			["flex", [primaryFlex, !primaryFlex]],
 			["widthBonus", [-3, -2, -1, 0, 1, 3]],
 			["gapBonus", [-1, 0, 1]],
-			["ppShift", [-2, -1, 0, 1, 2]],
+			["ppShift", smallFixed ? [-4, -2, -1, 0, 1, 2, 4, 6] : [-2, -1, 0, 1, 2]],
 			["densePitchBonus", [0, 1]],
 			["seed", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]],
 			["assignQuad", [0, 2]],
@@ -2996,13 +3017,19 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			["channelBonus", [{}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { denseA: 1, denseB: 1 }, { denseA: 1, pack: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, denseB: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]],
 			["distAsc", [false, true]],
 			["powderPerRow", [undefined, 3, 4, 6, 8, 10, 12]],
-			["bandShift", [{}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }, { steel: 1, pack: -2 }, { steel: 1, pack: 2 }]],
+			["bandShift", smallFixed ? [{}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }, { steel: 1, pack: -2 }, { steel: 1, pack: 2 }, { pack: 2 }, { pack: 2, denseB: 2 }, { steel: 1, pack: 2, denseB: 2 }] : [{}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }, { steel: 1, pack: -2 }, { steel: 1, pack: 2 }]],
 			["fold", [false, true]],
 			["foldSplit", [0, 1, 2]],
-			["foldGap", [0, 2, 4]],
+			["foldGap", smallFixed ? [0, 1, 2, 3, 4] : [0, 2, 4]],
 			["supplySpread", [false, true]],
 			["coreShiftX", [-9, -6, -3, 0]],
 			["coreShiftY", [-2, 0, 2]],
+			...(smallFixed ? [
+				["ppRowShift", [-2, -1, 0, 1]],
+				["turnCost", [0, 0.1, 0.3, 0.6]],
+				["shareCost", [0.05, 0.2, 0.4]],
+				["presentPenalty", [2, 4, 8, 16]],
+			] as [keyof BusVariant, unknown[]][] : []),
 		];
 		// 決定的な疑似乱数 (プラン規模で種を決め、再現性を保つ)
 		let rngState = (plan.totalMachines * 2654435761 + Math.round(plan.requestedRate * 60000)) >>> 0;
@@ -3038,7 +3065,7 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			flex: pick([primaryFlex, primaryFlex, primaryFlex, primaryFlex, !primaryFlex]),
 			widthBonus: pick([-2, -1, 0, 0, 1, 3]),
 			gapBonus: pick([-1, 0, 0]),
-			ppShift: pick([-2, -1, 0, 1, 2]),
+			ppShift: pick(smallFixed ? [-4, -2, -1, 0, 1, 2, 4, 6] : [-2, -1, 0, 1, 2]),
 			densePitchBonus: pick([0, 1]),
 			seed: Math.floor(rnd() * 32),
 			assignQuad: pick([0, 0, 2]),
@@ -3051,20 +3078,50 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			topShift: pick([-3, 0, 0, 1, 2, 3, 6]),
 			steelPitchBonus: pick([-1, 0, 0, 1]),
 			denseBPitchBonus: pick([0, 0, 1]),
-			channelBonus: pick([{}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]),
+			channelBonus: pick(smallFixed ? [{}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }, { denseA: 1, denseB: 1, powderB: 1 }] : [{}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]),
 			distAsc: pick([false, true]),
 			powderPerRow: pick([undefined, undefined, 3, 4, 6, 10, 12]),
-			bandShift: pick([{}, {}, {}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }]),
+			bandShift: pick(smallFixed ? [{}, {}, {}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }, { pack: 2 }, { pack: 2, denseB: 2 }] : [{}, {}, {}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }]),
 			// 小さいマップでは折り返し候補しか一辺に収まらない
 			fold: side !== null && side <= 50 ? true : undefined,
 			foldSplit: pick([0, 1, 2]),
-			foldGap: pick([0, 0, 2, 4]),
+			foldGap: pick(smallFixed ? [0, 1, 1, 2, 3, 4] : [0, 0, 2, 4]),
 			supplySpread: pick([false, true]),
 			coreShiftX: pick([-9, -6, -3, 0]),
+			...(smallFixed ? {
+				coreShiftY: pick([-2, 0, 0, 2]),
+				ppRowShift: pick([-2, -1, 0, 0, 1]),
+				turnCost: pick([0, 0.1, 0.3, 0.3, 0.6]),
+				shareCost: pick([0.05, 0.2, 0.4, 0.4]),
+				presentPenalty: pick([2, 4, 8, 8, 16]),
+			} : {}),
 		});
 		// 最前段: 主要軸の構造化グリッド。完成候補は分割・植物粉末位置・
 		// 割当て係数・高密度ピッチ・内容幅の組合せで決まることが多く、
-		// ここを系統的に当たるとランダムより確実に届く。
+		// ここを系統的に当たるとランダムより確実に届く。小さいマップでは
+		// 折り返し候補しか収まらないため、列間チャネル・帯ずらし・植物
+		// 粉末位置の組合せを系統的に当てる (通常グリッドは全て収まらず
+		// 空回りしていた)。試行数は全体の上限の中で数える。
+		if (smallFixed) {
+			for (const flex of [true, false]) {
+				for (const foldGap of [0, 1, 2]) {
+					for (const channelBonus of [{}, { denseA: 1, denseB: 1, powderB: 1 }]) {
+						for (const bandShift of [{ steel: 1 }, { pack: 2, denseB: 2 }]) {
+							for (const ppShift of [0, 4]) {
+								if (allSuccesses.length > 0 || builds >= maxBuilds - 40) break;
+								const variant: BusVariant = {
+									...base, flex, fold: true, foldSplit: 1, foldGap, channelBonus,
+									bandShift, ppShift, supplySpread: true,
+									coreShiftX: bandShift.pack ? -6 : -9, assignQuad: 0,
+								};
+								if (!fits(variant)) continue;
+								if (trySearch(variant)) break;
+							}
+						}
+					}
+				}
+			}
+		}
 		for (const splitShift of [-1, 0, 1]) {
 			for (const ppShift of [-2, 0]) {
 				for (const assignQuad of [0, 2]) {
@@ -3170,7 +3227,10 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 	let best: LayoutResult | null = null;
 	let bestScore = Infinity;
 	for (const result of failures) {
-		const score = (auditLayout(result).length + result.violations.length) * 100000 + result.width * result.height;
+		// 完成しない場合の最良選びも評価順序 (違反・監査 -> 外周面積 ->
+		// ブリッジ) に揃える。ブリッジを数えないと、同違反・同面積で
+		// ブリッジの多い候補が先に見つかったというだけで選ばれる。
+		const score = (auditLayout(result).length + result.violations.length) * 10000000 + result.width * result.height * 1000 + bridgesOf(result);
 		if (score < bestScore) {
 			best = result;
 			bestScore = score;

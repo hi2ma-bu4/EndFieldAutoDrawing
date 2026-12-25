@@ -6493,6 +6493,8 @@ var BusBuilder = class {
     this.patternId = patternId;
     this.variant = variant;
     this.roles = deriveBusRoles(plan);
+    if (variant.turnCost !== void 0) this.turnCost = variant.turnCost;
+    if (variant.shareCost !== void 0) this.shareCost = variant.shareCost;
     for (const rp of plan.recipes) {
       const m = getMachine(rp.recipe.machineId);
       for (let i = 0; i < rp.count; i++) {
@@ -7658,7 +7660,7 @@ var BusBuilder = class {
       if (!best) return;
       restore(best);
       failed = [...best.failed];
-      this.presentPenalty = 8;
+      this.presentPenalty = this.variant.presentPenalty ?? 8;
       let stagnant = 0;
       const maxAttempts = this.variant.fastEval ? 120 : 300;
       const stagnantLimit = this.variant.fastEval ? 20 : 40;
@@ -8312,7 +8314,7 @@ var BusBuilder = class {
     {
       const ideals = Array.from({ length: ppU }, (_, i) => Math.round(pitchDenseA * 2 / 3) + this.variant.ppShift + i * Math.round(width / Math.max(1, ppU)));
       const xs = gapPlace(1, pitchDenseA, n(r.denseA), machineOf(r.denseA).w, ideals);
-      xs.forEach((x, i) => this.band(r.plantPowder, i, 1, x, 6, yDenseA + (large ? 3 : 4), 180));
+      xs.forEach((x, i) => this.band(r.plantPowder, i, 1, x, 6, yDenseA + (large ? 3 : 4) + (this.variant.ppRowShift ?? 0), 180));
     }
     this.band(r.seed, 0, seedU, 0, pitchSeed, ySeedU);
     this.band(r.plant, 0, plantU, this.variant.bandShift?.plant ?? 0, pitchPlant, yPlantU);
@@ -8364,7 +8366,7 @@ var BusBuilder = class {
       const lower = n(r.plantPowder) - ppU;
       const ideals = Array.from({ length: lower }, (_, i) => Math.floor(width / 4) + this.variant.ppShift + i * 2 * pitchDenseB);
       const xs = gapPlace(0, pitchDenseB, n(r.denseB), machineOf(r.denseB).w, ideals);
-      xs.forEach((x, i) => this.band(r.plantPowder, ppU + i, 1, x, 9, yDenseB + 3));
+      xs.forEach((x, i) => this.band(r.plantPowder, ppU + i, 1, x, 9, yDenseB + 3 + (this.variant.ppRowShift ?? 0)));
     }
     const groups = Math.ceil(n(r.powderB) / 2);
     for (let i = 0; i < groups; i++) {
@@ -8615,6 +8617,12 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
     if (sideF !== null && sideF <= 50) {
       for (const flex of [true, false]) {
         for (const p of [
+          // 固定辺の小さいマップ向け: 列間チャネル1・包装/高密度B帯ずらし・
+          // 植物粉末位置の組合せ。自由配置では従来候補の順序を変えない。
+          ...fixed ? [
+            { supplySpread: true, foldGap: 1, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -6, bandShift: { pack: 2, denseB: 2 }, ppShift: 4, assignQuad: 0, distAsc: true, seed: 2 },
+            { supplySpread: true, foldGap: 1, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 }, ppRowShift: -2 }
+          ] : [],
           { supplySpread: true, foldGap: 2, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 } },
           { supplySpread: true, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -6, bandShift: { steel: 1 }, seed: 1 },
           { foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 } },
@@ -8667,7 +8675,11 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       foldGap: effective.foldGap ?? 0,
       supplySpread: effective.supplySpread ?? false,
       coreShiftX: effective.coreShiftX ?? 0,
-      coreShiftY: effective.coreShiftY ?? 0
+      coreShiftY: effective.coreShiftY ?? 0,
+      ppRowShift: effective.ppRowShift ?? 0,
+      turnCost: effective.turnCost ?? 0.3,
+      shareCost: effective.shareCost ?? 0.4,
+      presentPenalty: effective.presentPenalty ?? 8
     });
     if (!force && tried.has(key5)) return false;
     tried.add(key5);
@@ -8706,11 +8718,12 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
     }
   }
   if (allSuccesses.length === 0 && triedEntries.length > 0) {
+    const smallFixed = fixed && side !== null && side <= 50;
     const axes = [
       ["flex", [primaryFlex, !primaryFlex]],
       ["widthBonus", [-3, -2, -1, 0, 1, 3]],
       ["gapBonus", [-1, 0, 1]],
-      ["ppShift", [-2, -1, 0, 1, 2]],
+      ["ppShift", smallFixed ? [-4, -2, -1, 0, 1, 2, 4, 6] : [-2, -1, 0, 1, 2]],
       ["densePitchBonus", [0, 1]],
       ["seed", [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]],
       ["assignQuad", [0, 2]],
@@ -8726,13 +8739,19 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       ["channelBonus", [{}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { denseA: 1, denseB: 1 }, { denseA: 1, pack: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, denseB: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]],
       ["distAsc", [false, true]],
       ["powderPerRow", [void 0, 3, 4, 6, 8, 10, 12]],
-      ["bandShift", [{}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }, { steel: 1, pack: -2 }, { steel: 1, pack: 2 }]],
+      ["bandShift", smallFixed ? [{}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }, { steel: 1, pack: -2 }, { steel: 1, pack: 2 }, { pack: 2 }, { pack: 2, denseB: 2 }, { steel: 1, pack: 2, denseB: 2 }] : [{}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }, { steel: 1, pack: -2 }, { steel: 1, pack: 2 }]],
       ["fold", [false, true]],
       ["foldSplit", [0, 1, 2]],
-      ["foldGap", [0, 2, 4]],
+      ["foldGap", smallFixed ? [0, 1, 2, 3, 4] : [0, 2, 4]],
       ["supplySpread", [false, true]],
       ["coreShiftX", [-9, -6, -3, 0]],
-      ["coreShiftY", [-2, 0, 2]]
+      ["coreShiftY", [-2, 0, 2]],
+      ...smallFixed ? [
+        ["ppRowShift", [-2, -1, 0, 1]],
+        ["turnCost", [0, 0.1, 0.3, 0.6]],
+        ["shareCost", [0.05, 0.2, 0.4]],
+        ["presentPenalty", [2, 4, 8, 16]]
+      ] : []
     ];
     let rngState = plan.totalMachines * 2654435761 + Math.round(plan.requestedRate * 6e4) >>> 0;
     const rnd = () => {
@@ -8761,7 +8780,7 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       flex: pick([primaryFlex, primaryFlex, primaryFlex, primaryFlex, !primaryFlex]),
       widthBonus: pick([-2, -1, 0, 0, 1, 3]),
       gapBonus: pick([-1, 0, 0]),
-      ppShift: pick([-2, -1, 0, 1, 2]),
+      ppShift: pick(smallFixed ? [-4, -2, -1, 0, 1, 2, 4, 6] : [-2, -1, 0, 1, 2]),
       densePitchBonus: pick([0, 1]),
       seed: Math.floor(rnd() * 32),
       assignQuad: pick([0, 0, 2]),
@@ -8774,17 +8793,52 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       topShift: pick([-3, 0, 0, 1, 2, 3, 6]),
       steelPitchBonus: pick([-1, 0, 0, 1]),
       denseBPitchBonus: pick([0, 0, 1]),
-      channelBonus: pick([{}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]),
+      channelBonus: pick(smallFixed ? [{}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }, { denseA: 1, denseB: 1, powderB: 1 }] : [{}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]),
       distAsc: pick([false, true]),
       powderPerRow: pick([void 0, void 0, 3, 4, 6, 10, 12]),
-      bandShift: pick([{}, {}, {}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }]),
+      bandShift: pick(smallFixed ? [{}, {}, {}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }, { pack: 2 }, { pack: 2, denseB: 2 }] : [{}, {}, {}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }]),
       // 小さいマップでは折り返し候補しか一辺に収まらない
       fold: side !== null && side <= 50 ? true : void 0,
       foldSplit: pick([0, 1, 2]),
-      foldGap: pick([0, 0, 2, 4]),
+      foldGap: pick(smallFixed ? [0, 1, 1, 2, 3, 4] : [0, 0, 2, 4]),
       supplySpread: pick([false, true]),
-      coreShiftX: pick([-9, -6, -3, 0])
+      coreShiftX: pick([-9, -6, -3, 0]),
+      ...smallFixed ? {
+        coreShiftY: pick([-2, 0, 0, 2]),
+        ppRowShift: pick([-2, -1, 0, 0, 1]),
+        turnCost: pick([0, 0.1, 0.3, 0.3, 0.6]),
+        shareCost: pick([0.05, 0.2, 0.4, 0.4]),
+        presentPenalty: pick([2, 4, 8, 8, 16])
+      } : {}
     });
+    if (smallFixed) {
+      for (const flex of [true, false]) {
+        for (const foldGap of [0, 1, 2]) {
+          for (const channelBonus of [{}, { denseA: 1, denseB: 1, powderB: 1 }]) {
+            for (const bandShift of [{ steel: 1 }, { pack: 2, denseB: 2 }]) {
+              for (const ppShift of [0, 4]) {
+                if (allSuccesses.length > 0 || builds >= maxBuilds - 40) break;
+                const variant = {
+                  ...base,
+                  flex,
+                  fold: true,
+                  foldSplit: 1,
+                  foldGap,
+                  channelBonus,
+                  bandShift,
+                  ppShift,
+                  supplySpread: true,
+                  coreShiftX: bandShift.pack ? -6 : -9,
+                  assignQuad: 0
+                };
+                if (!fits(variant)) continue;
+                if (trySearch(variant)) break;
+              }
+            }
+          }
+        }
+      }
+    }
     for (const splitShift of [-1, 0, 1]) {
       for (const ppShift of [-2, 0]) {
         for (const assignQuad of [0, 2]) {
@@ -8881,7 +8935,7 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
   let best = null;
   let bestScore = Infinity;
   for (const result of failures) {
-    const score = (auditLayout(result).length + result.violations.length) * 1e5 + result.width * result.height;
+    const score = (auditLayout(result).length + result.violations.length) * 1e7 + result.width * result.height * 1e3 + bridgesOf(result);
     if (score < bestScore) {
       best = result;
       bestScore = score;
