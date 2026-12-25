@@ -305,6 +305,13 @@ export interface BusVariant {
 	powderPerRow?: number;
 	/** 上辺搬出口列の開始位置ずらし */
 	topShift?: number;
+	/**
+	 * 固定ハブの搬出口を辺いっぱいに分散し、置ける位置を全て候補に
+	 * する。左端に詰めると辺の右半分が空き、右側の消費者は左端や
+	 * 核心から長距離供給を受けるしかなくなる。使われなかった搬出口
+	 * は生成後に除去される。
+	 */
+	supplySpread?: boolean;
 	/** 鋼帯ピッチの追加分 */
 	steelPitchBonus?: number;
 	/** 高密度B帯ピッチの追加分 */
@@ -318,8 +325,14 @@ export interface BusVariant {
 	 * 高さを半分にする候補として使う。
 	 */
 	fold?: boolean;
-	/** 折る位置。0=部品帯以降、1=鋼帯以降を右列へ移す */
+	/** 折る位置。0=部品帯以降、1=鋼帯以降、2=下部採種帯以降を右列へ移す */
 	foldSplit?: number;
+	/**
+	 * 折り返し2列の間の追加チャネル幅。固定サイズに余白があるのに
+	 * 右端へ残すと、列を跨ぐレーンが細い列間チャネルで飽和する。
+	 * 余白は列間へ配る方が配線容量になる。
+	 */
+	foldGap?: number;
 	/** 協約核心の位置ずらし (折り返し候補で核心の置き場を振る) */
 	coreShiftX?: number;
 	coreShiftY?: number;
@@ -499,15 +512,32 @@ export class BusBuilder {
 			}
 		}
 		const sources: PortPoint[] = [];
+		// 分散配置では辺の両端まで等間隔に置く (間隔は搬出口幅以上)
+		const spreadPos = (count: number, lo: number, hi: number): number[] => {
+			if (count <= 1) return [lo];
+			const pos: number[] = [];
+			for (let i = 0; i < count; i++) {
+				const ideal = lo + Math.round((i * (hi - lo)) / (count - 1));
+				pos.push(Math.max(ideal, (pos[i - 1] ?? lo - DEPOT_UNLOADER.w) + DEPOT_UNLOADER.w));
+			}
+			return pos;
+		};
+		const topXs = this.variant.supplySpread
+			? spreadPos(topUnloaders.length, topStart, Math.max(topStart, right - DEPOT_UNLOADER.w))
+			: topUnloaders.map((_, i) => topStart + i * DEPOT_UNLOADER.w);
 		topUnloaders.forEach((u, i) => {
-			const x = topStart + i * DEPOT_UNLOADER.w;
+			const x = topXs[i]!;
 			this.placeFacility(DEPOT_UNLOADER, x, depth, 0);
 			sources.push({ x: x + 1, y: depth, dir: "bottom", item: u.item });
 		});
-		for (const u of leftUnloaders) {
-			this.placeFacility(DEPOT_UNLOADER, depth, u.y, 270);
-			sources.push({ x: depth, y: u.y + 1, dir: "right", item: u.item });
-		}
+		const leftYs = this.variant.supplySpread
+			? spreadPos(leftUnloaders.length, depth + 1, Math.max(depth + 1, bottom - DEPOT_UNLOADER.w))
+			: leftUnloaders.map((u) => u.y);
+		leftUnloaders.forEach((u, i) => {
+			const y = leftYs[i]!;
+			this.placeFacility(DEPOT_UNLOADER, depth, y, 270);
+			sources.push({ x: depth, y: y + 1, dir: "right", item: u.item });
+		});
 		return sources;
 	}
 
@@ -1696,7 +1726,7 @@ export class BusBuilder {
 					}
 					continue;
 				}
-				if (blockers.size > 10) {
+				if (blockers.size > 20) {
 					stagnant++;
 					continue;
 				}
@@ -2298,14 +2328,16 @@ export class BusBuilder {
 		// 折り返し: 部品帯以降を右列へ移す。下半分の最上段 (部品帯) を
 		// 上半分の最上段 (粉末A帯) の高さに合わせ、核心は左列の下
 		// (鋼帯の下の空き) に置く。
-		this.foldDx = fold ? width + 2 : 0;
-		this.foldDy = fold ? yPowderA - (this.variant.foldSplit === 1 ? ySteel : yPart) : 0;
+		this.foldDx = fold ? width + 2 + (this.variant.foldGap ?? 0) : 0;
+		this.foldDy = fold ? yPowderA - (this.variant.foldSplit === 2 ? ySeedL : this.variant.foldSplit === 1 ? ySteel : yPart) : 0;
 		this.foldLower = false;
 		const coreDx = fold
-			? Math.max(0, width - 9) + (this.variant.coreShiftX ?? 0)
+			? (this.variant.foldSplit === 2 ? this.foldDx + Math.max(0, width - 9) : Math.max(0, width - 9)) + (this.variant.coreShiftX ?? 0)
 			: coreCorner ? coreSide - 9 - 6 : large ? width - 6 : width - 3;
 		const coreY = fold
-			? (this.variant.foldSplit === 1 ? ySteel : ySteel + machineOf(r.steel).h + 1) + (this.variant.coreShiftY ?? 0)
+			? (this.variant.foldSplit === 2
+				? yPowderA + (yMidB + machineOf(r.midB).h - ySeedL) + 1
+				: this.variant.foldSplit === 1 ? ySteel : ySteel + machineOf(r.steel).h + 1) + (this.variant.coreShiftY ?? 0)
 			: coreCorner ? coreSide - 9 : large ? yDenseB : ySeedU;
 		if (this.fixedHub) {
 			// 固定ハブ: 左辺があるパターン (中枢) は上辺で原料A、左辺で
@@ -2313,24 +2345,51 @@ export class BusBuilder {
 			// 上辺搬出口と核心ポートで賄う。搬出口は原料レーン数分で、
 			// 原料B側は予備2個を足す (未接続分は生成後に除去される)。
 			const hasLeft = hubPattern(this.patternId).edges.includes("left");
-			this.offsetX = hasLeft ? 6 : 2;
+			// 左辺ハブが無いパターンでは左端まで使える。左2列を空けると
+			// 上辺搬出口も1個分減り、右端の配線チャネルも狭くなる。
+			this.offsetX = hasLeft ? 6 : 0;
 			const side = hubPattern(this.patternId).areaSide;
-			const topStart = (large ? this.offsetX : 2) + (this.variant.topShift ?? 0);
+			const topMin = hasLeft ? 2 : 0;
+			const topStart = Math.max(topMin, (hasLeft && large ? this.offsetX : topMin) + (this.variant.topShift ?? 0));
 			// 上辺に並べられる搬出口数は辺の長さで頭打ちする。収まらない
 			// 分は核心ポートで賄い、それでも足りない規模は供給スロット
 			// 不足として完成しない (辺の外へ搬出口を置かない)。
 			const topCap = side === null ? Infinity : Math.max(0, Math.floor((side - topStart) / DEPOT_UNLOADER.w));
+			// 分散配置では置ける位置を全て候補にする。原料の割当は需要
+			// レーン比で分け、どちらの原料も需要分は確保する (核心ポート
+			// は任意原料なので、不足分はそちらで賄える)。
+			const spreadTop = this.variant.supplySpread === true && side !== null;
 			const top: { item: ItemId }[] = hasLeft
-				? Array.from({ length: Math.min(topCap, large ? lanesA - 1 : lanesA) }, () => ({ item: r.rawA }))
-				: [
-						...Array.from({ length: lanesA }, () => ({ item: r.rawA })),
-						...Array.from({ length: lanesB + 2 }, () => ({ item: r.rawB })),
-					].slice(0, topCap);
+				? Array.from(
+						{ length: spreadTop ? topCap : Math.min(topCap, large ? lanesA - 1 : lanesA) },
+						() => ({ item: r.rawA }),
+					)
+				: spreadTop
+					? (() => {
+							const total = lanesA + lanesB;
+							const aCount = Math.min(
+								Math.max(lanesA, Math.round((topCap * lanesA) / Math.max(1, total))),
+								Math.max(lanesA, topCap - lanesB),
+							);
+							return [
+								...Array.from({ length: Math.min(aCount, topCap) }, () => ({ item: r.rawA })),
+								...Array.from({ length: Math.max(0, topCap - aCount) }, () => ({ item: r.rawB })),
+							];
+						})()
+					: [
+							...Array.from({ length: lanesA }, () => ({ item: r.rawA })),
+							...Array.from({ length: lanesB + 2 }, () => ({ item: r.rawB })),
+						].slice(0, topCap);
 			const left: { y: number; item: ItemId }[] = [];
 			if (hasLeft) {
-				if (large) left.push({ y: 3, item: r.rawA });
-				const leftStartY = (large ? ySteel - 3 : yPlantL + 1) + (this.variant.leftShift ?? 0);
-				for (let i = 0; i < lanesB + 2; i++) left.push({ y: leftStartY + i * 3, item: r.rawB });
+				if (spreadTop) {
+					const leftCap = Math.max(0, Math.floor((side! - (hubPattern(this.patternId).insideDepth + 1)) / DEPOT_UNLOADER.w));
+					for (let i = 0; i < leftCap; i++) left.push({ y: 3 + i * 3, item: r.rawB });
+				} else {
+					if (large) left.push({ y: 3, item: r.rawA });
+					const leftStartY = (large ? ySteel - 3 : yPlantL + 1) + (this.variant.leftShift ?? 0);
+					for (let i = 0; i < lanesB + 2; i++) left.push({ y: leftStartY + i * 3, item: r.rawB });
+				}
 			}
 			// 固定ハブはマップ固定サイズの辺いっぱいに常設で、ラインの
 			// 内容幅では決まらない。辺の端から端まで置くのが実機の形で、
@@ -2427,17 +2486,18 @@ export class BusBuilder {
 		// 折り返し候補では折る位置以降が右列 (下半分) になる
 		if (fold && this.variant.foldSplit === 1) this.foldLower = true;
 		this.band(r.steel, 0, n(r.steel), 3 + (this.variant.bandShift?.steel ?? 0), pitchSteel, ySteel);
-		this.foldLower = fold;
+		this.foldLower = fold && this.variant.foldSplit !== 2;
 		this.band(r.part, 0, n(r.part), 3 + (this.variant.bandShift?.steel ?? 0), pitchSteel, yPart);
 		for (let u = 0; u < n(r.target); u++) {
 			this.band(r.target, u, 1, u * pitchPack + 6 + (this.variant.bandShift?.pack ?? 0), 6, yPack);
 			const stash = {
-				x: this.offsetX + (fold ? this.foldDx : 0) + u * pitchPack + 12 + (this.variant.bandShift?.pack ?? 0),
-				y: yPack + (fold ? this.foldDy : 0),
+				x: this.offsetX + (this.foldLower ? this.foldDx : 0) + u * pitchPack + 12 + (this.variant.bandShift?.pack ?? 0),
+				y: yPack + (this.foldLower ? this.foldDy : 0),
 			};
 			this.stashPos.push(stash);
 			this.placeFacility(PROTOCOL_STASH, stash.x, stash.y);
 		}
+		this.foldLower = fold;
 		// 下部: 採種 → 栽培。採種帯は包装帯と高さが重なるため、包装機と
 		// 貯蔵箱の隙間へ置く (台数が変わっても重ならないため)。
 		{
@@ -2787,6 +2847,8 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 		if (sideF !== null && sideF <= 50) {
 			for (const flex of [true, false]) {
 				for (const p of [
+					{ supplySpread: true, foldGap: 2, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 } },
+					{ supplySpread: true, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -6, bandShift: { steel: 1 }, seed: 1 },
 					{ foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 } },
 					{ foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -6, bandShift: { steel: 1 }, seed: 1 },
 					{ foldSplit: 1, channelBonus: { pack: 1, powderB: 1 } },
@@ -2857,6 +2919,8 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			bandShift: effective.bandShift ?? {},
 			fold: effective.fold ?? false,
 			foldSplit: effective.foldSplit ?? 0,
+			foldGap: effective.foldGap ?? 0,
+			supplySpread: effective.supplySpread ?? false,
 			coreShiftX: effective.coreShiftX ?? 0,
 			coreShiftY: effective.coreShiftY ?? 0,
 		});
@@ -2926,15 +2990,17 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			["spreadBonus", [0, 2, 3, 4, 6]],
 			["plantPitch", [6, 7, 8, 9]],
 			["leftShift", [-6, -3, 0, 3, 6, 9]],
-			["topShift", [-6, -3, 0, 3, 6, 9]],
+			["topShift", [-6, -3, 0, 1, 2, 3, 6, 9]],
 			["steelPitchBonus", [-1, 0, 1]],
 			["denseBPitchBonus", [0, 1]],
 			["channelBonus", [{}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { denseA: 1, denseB: 1 }, { denseA: 1, pack: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, denseB: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]],
 			["distAsc", [false, true]],
-			["powderPerRow", [undefined, 10, 12]],
+			["powderPerRow", [undefined, 3, 4, 6, 8, 10, 12]],
 			["bandShift", [{}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }, { steel: 1, pack: -2 }, { steel: 1, pack: 2 }]],
 			["fold", [false, true]],
-			["foldSplit", [0, 1]],
+			["foldSplit", [0, 1, 2]],
+			["foldGap", [0, 2, 4]],
+			["supplySpread", [false, true]],
 			["coreShiftX", [-9, -6, -3, 0]],
 			["coreShiftY", [-2, 0, 2]],
 		];
@@ -2959,7 +3025,7 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 			if (tryVariant(variant, true)) return true;
 			if (triedEntries.length === before) return false;
 			const entry = triedEntries[triedEntries.length - 1]!;
-			if (entry.result.violations.length <= 2 && builds < maxBuilds) {
+			if (entry.result.violations.length <= 6 && builds < maxBuilds) {
 				return tryVariant(variant, false, true);
 			}
 			return false;
@@ -2970,28 +3036,30 @@ export function buildBusLayout(plan: ProductionPlan, patternId: HubPatternId = "
 		const randomVariant = (): BusVariant => ({
 			...base,
 			flex: pick([primaryFlex, primaryFlex, primaryFlex, primaryFlex, !primaryFlex]),
-			widthBonus: pick([-2, 0, 0, 3]),
+			widthBonus: pick([-2, -1, 0, 0, 1, 3]),
 			gapBonus: pick([-1, 0, 0]),
 			ppShift: pick([-2, -1, 0, 1, 2]),
 			densePitchBonus: pick([0, 1]),
-			seed: Math.floor(rnd() * 8),
+			seed: Math.floor(rnd() * 32),
 			assignQuad: pick([0, 0, 2]),
 			splitShift: pick([-1, 0, 1]),
 			topGap: pick([0, 1]),
 			crossShare: pick([false, true]),
 			spreadBonus: pick([0, 0, 2, 4]),
-			plantPitch: pick([7, 8, 9, 9]),
+			plantPitch: pick([6, 7, 8, 9, 9]),
 			leftShift: pick([-3, 0, 0, 3, 6]),
-			topShift: pick([-3, 0, 0, 3, 6]),
+			topShift: pick([-3, 0, 0, 1, 2, 3, 6]),
 			steelPitchBonus: pick([-1, 0, 0, 1]),
 			denseBPitchBonus: pick([0, 0, 1]),
-			channelBonus: pick([{}, {}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }]),
+			channelBonus: pick([{}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]),
 			distAsc: pick([false, true]),
-			powderPerRow: pick([undefined, undefined, undefined, 10, 12]),
+			powderPerRow: pick([undefined, undefined, 3, 4, 6, 10, 12]),
 			bandShift: pick([{}, {}, {}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }]),
 			// 小さいマップでは折り返し候補しか一辺に収まらない
 			fold: side !== null && side <= 50 ? true : undefined,
-			foldSplit: pick([0, 1]),
+			foldSplit: pick([0, 1, 2]),
+			foldGap: pick([0, 0, 2, 4]),
+			supplySpread: pick([false, true]),
 			coreShiftX: pick([-9, -6, -3, 0]),
 		});
 		// 最前段: 主要軸の構造化グリッド。完成候補は分割・植物粉末位置・

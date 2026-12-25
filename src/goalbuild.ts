@@ -701,18 +701,43 @@ function placeInfra(grid: Grid, blockTrunks = true, supplySlots = 30, coreX = CO
 		// 下面 (クラスタ側) を優先し、上面は予備
 		.sort((a, b) => (a.dir === "bottom" ? 0 : 1) - (b.dir === "bottom" ? 0 : 1));
 
-	// 倉庫搬出口スロット: 上辺スパインの下側 (回転0、ポートは下向き)
-	for (let i = 0, sx = 4; i < topSections; i++, sx += DEPOT_BUS_SECTION.w) {
-		for (const ox of [sx, sx + 3]) {
-			if (ox + DEPOT_UNLOADER.w > grid.w) continue;
+	// 倉庫搬出口スロット: 搬出口は幅3なので、部品8マスに2個 (6マス)
+	// ではなく3マスピッチで詰めれば辺いっぱいに置ける。候補数は
+	// 従来の意図数 (topUnloaders/leftUnloaders) までとし、置ける
+	// 位置全体から等間隔に選んで辺の端まで分散させる。詰めずに
+	// 左へ寄せると、辺の右半分が空いて供給が届かない。
+	const spreadPick = (positions: number[], count: number): number[] => {
+		if (positions.length <= count) return positions;
+		if (count <= 1) return positions.slice(0, count);
+		const picked: number[] = [];
+		for (let i = 0; i < count; i++) {
+			const p = positions[Math.round((i * (positions.length - 1)) / (count - 1))]!;
+			if (!picked.includes(p)) picked.push(p);
+		}
+		return picked;
+	};
+	// 上辺スパインの下側 (回転0、ポートは下向き)。左辺スパインが
+	// ある場合はその占有列 (x<4) を避ける。
+	{
+		const hubLen = 4 + topSections * DEPOT_BUS_SECTION.w;
+		const positions: number[] = [];
+		for (let ox = leftSections > 0 ? 4 : 0; ox + DEPOT_UNLOADER.w <= Math.min(grid.w, hubLen); ox += DEPOT_UNLOADER.w) {
+			positions.push(ox);
+		}
+		for (const ox of spreadPick(positions, topUnloaders)) {
 			const pf: PlacedFacility = { facility: DEPOT_UNLOADER, x: ox, y: 4, rotation: 0 };
 			const port = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, ox, 4, 0)[0]!;
 			sources.push({ kind: "unloader", port, item: null, remaining: BELT_RATE, unloader: pf, used: false });
 		}
 	}
-	// 倉庫搬出口スロット: 左辺スパインの右側 (回転270、ポートは右向き)
-	for (let i = 0, sy = 4; i < leftSections; i++, sy += DEPOT_BUS_SECTION.w) {
-		for (const oy of [sy + 1, sy + 4]) {
+	// 左辺スパインの右側 (回転270、ポートは右向き)
+	{
+		const hubLen = 4 + leftSections * DEPOT_BUS_SECTION.w;
+		const positions: number[] = [];
+		for (let oy = 4; oy + DEPOT_UNLOADER.w <= Math.min(grid.h, hubLen); oy += DEPOT_UNLOADER.w) {
+			positions.push(oy);
+		}
+		for (const oy of spreadPick(positions, leftUnloaders)) {
 			const pf: PlacedFacility = { facility: DEPOT_UNLOADER, x: 4, y: oy, rotation: 270 };
 			const port = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, 4, oy, 270)[0]!;
 			sources.push({ kind: "unloader", port, item: null, remaining: BELT_RATE, unloader: pf, used: false });

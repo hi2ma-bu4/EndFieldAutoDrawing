@@ -2294,16 +2294,35 @@ function placeInfra(grid, blockTrunks = true, supplySlots = 30, coreX = CORE_X, 
     sources.push({ kind: "core", port: p, item: null, remaining: BELT_RATE2, unloader: null, used: false });
   }
   const deliveryPorts = globalPorts(AGREEMENT_CORE.w, AGREEMENT_CORE.h, AGREEMENT_CORE.inputs, coreX, CORE_Y, 0).sort((a, b) => (a.dir === "bottom" ? 0 : 1) - (b.dir === "bottom" ? 0 : 1));
-  for (let i = 0, sx = 4; i < topSections; i++, sx += DEPOT_BUS_SECTION.w) {
-    for (const ox of [sx, sx + 3]) {
-      if (ox + DEPOT_UNLOADER.w > grid.w) continue;
+  const spreadPick = (positions, count) => {
+    if (positions.length <= count) return positions;
+    if (count <= 1) return positions.slice(0, count);
+    const picked = [];
+    for (let i = 0; i < count; i++) {
+      const p = positions[Math.round(i * (positions.length - 1) / (count - 1))];
+      if (!picked.includes(p)) picked.push(p);
+    }
+    return picked;
+  };
+  {
+    const hubLen = 4 + topSections * DEPOT_BUS_SECTION.w;
+    const positions = [];
+    for (let ox = leftSections > 0 ? 4 : 0; ox + DEPOT_UNLOADER.w <= Math.min(grid.w, hubLen); ox += DEPOT_UNLOADER.w) {
+      positions.push(ox);
+    }
+    for (const ox of spreadPick(positions, topUnloaders)) {
       const pf = { facility: DEPOT_UNLOADER, x: ox, y: 4, rotation: 0 };
       const port = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, ox, 4, 0)[0];
       sources.push({ kind: "unloader", port, item: null, remaining: BELT_RATE2, unloader: pf, used: false });
     }
   }
-  for (let i = 0, sy = 4; i < leftSections; i++, sy += DEPOT_BUS_SECTION.w) {
-    for (const oy of [sy + 1, sy + 4]) {
+  {
+    const hubLen = 4 + leftSections * DEPOT_BUS_SECTION.w;
+    const positions = [];
+    for (let oy = 4; oy + DEPOT_UNLOADER.w <= Math.min(grid.h, hubLen); oy += DEPOT_UNLOADER.w) {
+      positions.push(oy);
+    }
+    for (const oy of spreadPick(positions, leftUnloaders)) {
       const pf = { facility: DEPOT_UNLOADER, x: 4, y: oy, rotation: 270 };
       const port = globalPorts(DEPOT_UNLOADER.w, DEPOT_UNLOADER.h, DEPOT_UNLOADER.outputs, 4, oy, 270)[0];
       sources.push({ kind: "unloader", port, item: null, remaining: BELT_RATE2, unloader: pf, used: false });
@@ -6619,15 +6638,27 @@ var BusBuilder = class {
       }
     }
     const sources = [];
+    const spreadPos = (count, lo, hi) => {
+      if (count <= 1) return [lo];
+      const pos = [];
+      for (let i = 0; i < count; i++) {
+        const ideal = lo + Math.round(i * (hi - lo) / (count - 1));
+        pos.push(Math.max(ideal, (pos[i - 1] ?? lo - DEPOT_UNLOADER.w) + DEPOT_UNLOADER.w));
+      }
+      return pos;
+    };
+    const topXs = this.variant.supplySpread ? spreadPos(topUnloaders.length, topStart, Math.max(topStart, right - DEPOT_UNLOADER.w)) : topUnloaders.map((_, i) => topStart + i * DEPOT_UNLOADER.w);
     topUnloaders.forEach((u, i) => {
-      const x = topStart + i * DEPOT_UNLOADER.w;
+      const x = topXs[i];
       this.placeFacility(DEPOT_UNLOADER, x, depth, 0);
       sources.push({ x: x + 1, y: depth, dir: "bottom", item: u.item });
     });
-    for (const u of leftUnloaders) {
-      this.placeFacility(DEPOT_UNLOADER, depth, u.y, 270);
-      sources.push({ x: depth, y: u.y + 1, dir: "right", item: u.item });
-    }
+    const leftYs = this.variant.supplySpread ? spreadPos(leftUnloaders.length, depth + 1, Math.max(depth + 1, bottom - DEPOT_UNLOADER.w)) : leftUnloaders.map((u) => u.y);
+    leftUnloaders.forEach((u, i) => {
+      const y = leftYs[i];
+      this.placeFacility(DEPOT_UNLOADER, depth, y, 270);
+      sources.push({ x: depth, y: y + 1, dir: "right", item: u.item });
+    });
     return sources;
   }
   /**
@@ -7657,7 +7688,7 @@ var BusBuilder = class {
           }
           continue;
         }
-        if (blockers.size > 10) {
+        if (blockers.size > 20) {
           stagnant++;
           continue;
         }
@@ -8171,26 +8202,46 @@ var BusBuilder = class {
     const lanesB = rawLanes(r.rawB);
     const coreSide = hubPattern(this.patternId).areaSide;
     const coreCorner = spread > 0 && this.fixedHub && coreSide !== null;
-    this.foldDx = fold ? width + 2 : 0;
-    this.foldDy = fold ? yPowderA - (this.variant.foldSplit === 1 ? ySteel : yPart) : 0;
+    this.foldDx = fold ? width + 2 + (this.variant.foldGap ?? 0) : 0;
+    this.foldDy = fold ? yPowderA - (this.variant.foldSplit === 2 ? ySeedL : this.variant.foldSplit === 1 ? ySteel : yPart) : 0;
     this.foldLower = false;
-    const coreDx = fold ? Math.max(0, width - 9) + (this.variant.coreShiftX ?? 0) : coreCorner ? coreSide - 9 - 6 : large ? width - 6 : width - 3;
-    const coreY = fold ? (this.variant.foldSplit === 1 ? ySteel : ySteel + machineOf(r.steel).h + 1) + (this.variant.coreShiftY ?? 0) : coreCorner ? coreSide - 9 : large ? yDenseB : ySeedU;
+    const coreDx = fold ? (this.variant.foldSplit === 2 ? this.foldDx + Math.max(0, width - 9) : Math.max(0, width - 9)) + (this.variant.coreShiftX ?? 0) : coreCorner ? coreSide - 9 - 6 : large ? width - 6 : width - 3;
+    const coreY = fold ? (this.variant.foldSplit === 2 ? yPowderA + (yMidB + machineOf(r.midB).h - ySeedL) + 1 : this.variant.foldSplit === 1 ? ySteel : ySteel + machineOf(r.steel).h + 1) + (this.variant.coreShiftY ?? 0) : coreCorner ? coreSide - 9 : large ? yDenseB : ySeedU;
     if (this.fixedHub) {
       const hasLeft = hubPattern(this.patternId).edges.includes("left");
-      this.offsetX = hasLeft ? 6 : 2;
+      this.offsetX = hasLeft ? 6 : 0;
       const side = hubPattern(this.patternId).areaSide;
-      const topStart = (large ? this.offsetX : 2) + (this.variant.topShift ?? 0);
+      const topMin = hasLeft ? 2 : 0;
+      const topStart = Math.max(topMin, (hasLeft && large ? this.offsetX : topMin) + (this.variant.topShift ?? 0));
       const topCap = side === null ? Infinity : Math.max(0, Math.floor((side - topStart) / DEPOT_UNLOADER.w));
-      const top = hasLeft ? Array.from({ length: Math.min(topCap, large ? lanesA - 1 : lanesA) }, () => ({ item: r.rawA })) : [
+      const spreadTop = this.variant.supplySpread === true && side !== null;
+      const top = hasLeft ? Array.from(
+        { length: spreadTop ? topCap : Math.min(topCap, large ? lanesA - 1 : lanesA) },
+        () => ({ item: r.rawA })
+      ) : spreadTop ? (() => {
+        const total = lanesA + lanesB;
+        const aCount = Math.min(
+          Math.max(lanesA, Math.round(topCap * lanesA / Math.max(1, total))),
+          Math.max(lanesA, topCap - lanesB)
+        );
+        return [
+          ...Array.from({ length: Math.min(aCount, topCap) }, () => ({ item: r.rawA })),
+          ...Array.from({ length: Math.max(0, topCap - aCount) }, () => ({ item: r.rawB }))
+        ];
+      })() : [
         ...Array.from({ length: lanesA }, () => ({ item: r.rawA })),
         ...Array.from({ length: lanesB + 2 }, () => ({ item: r.rawB }))
       ].slice(0, topCap);
       const left = [];
       if (hasLeft) {
-        if (large) left.push({ y: 3, item: r.rawA });
-        const leftStartY = (large ? ySteel - 3 : yPlantL + 1) + (this.variant.leftShift ?? 0);
-        for (let i = 0; i < lanesB + 2; i++) left.push({ y: leftStartY + i * 3, item: r.rawB });
+        if (spreadTop) {
+          const leftCap = Math.max(0, Math.floor((side - (hubPattern(this.patternId).insideDepth + 1)) / DEPOT_UNLOADER.w));
+          for (let i = 0; i < leftCap; i++) left.push({ y: 3 + i * 3, item: r.rawB });
+        } else {
+          if (large) left.push({ y: 3, item: r.rawA });
+          const leftStartY = (large ? ySteel - 3 : yPlantL + 1) + (this.variant.leftShift ?? 0);
+          for (let i = 0; i < lanesB + 2; i++) left.push({ y: leftStartY + i * 3, item: r.rawB });
+        }
       }
       const hubRight = side ?? this.offsetX + width + (large ? 14 : 6);
       const hubBottom = side ?? (large ? yMidB + 4 : Math.max(yMidB + 9, 74));
@@ -8267,17 +8318,18 @@ var BusBuilder = class {
     this.band(r.plant, 0, plantU, this.variant.bandShift?.plant ?? 0, pitchPlant, yPlantU);
     if (fold && this.variant.foldSplit === 1) this.foldLower = true;
     this.band(r.steel, 0, n(r.steel), 3 + (this.variant.bandShift?.steel ?? 0), pitchSteel, ySteel);
-    this.foldLower = fold;
+    this.foldLower = fold && this.variant.foldSplit !== 2;
     this.band(r.part, 0, n(r.part), 3 + (this.variant.bandShift?.steel ?? 0), pitchSteel, yPart);
     for (let u = 0; u < n(r.target); u++) {
       this.band(r.target, u, 1, u * pitchPack + 6 + (this.variant.bandShift?.pack ?? 0), 6, yPack);
       const stash = {
-        x: this.offsetX + (fold ? this.foldDx : 0) + u * pitchPack + 12 + (this.variant.bandShift?.pack ?? 0),
-        y: yPack + (fold ? this.foldDy : 0)
+        x: this.offsetX + (this.foldLower ? this.foldDx : 0) + u * pitchPack + 12 + (this.variant.bandShift?.pack ?? 0),
+        y: yPack + (this.foldLower ? this.foldDy : 0)
       };
       this.stashPos.push(stash);
       this.placeFacility(PROTOCOL_STASH, stash.x, stash.y);
     }
+    this.foldLower = fold;
     {
       const obstacles = [];
       for (let u = 0; u < n(r.target); u++) {
@@ -8563,6 +8615,8 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
     if (sideF !== null && sideF <= 50) {
       for (const flex of [true, false]) {
         for (const p of [
+          { supplySpread: true, foldGap: 2, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 } },
+          { supplySpread: true, foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -6, bandShift: { steel: 1 }, seed: 1 },
           { foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -9, bandShift: { steel: 1 } },
           { foldSplit: 1, channelBonus: { denseA: 1, denseB: 1, powderB: 1 }, coreShiftX: -6, bandShift: { steel: 1 }, seed: 1 },
           { foldSplit: 1, channelBonus: { pack: 1, powderB: 1 } },
@@ -8610,6 +8664,8 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       bandShift: effective.bandShift ?? {},
       fold: effective.fold ?? false,
       foldSplit: effective.foldSplit ?? 0,
+      foldGap: effective.foldGap ?? 0,
+      supplySpread: effective.supplySpread ?? false,
       coreShiftX: effective.coreShiftX ?? 0,
       coreShiftY: effective.coreShiftY ?? 0
     });
@@ -8664,15 +8720,17 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       ["spreadBonus", [0, 2, 3, 4, 6]],
       ["plantPitch", [6, 7, 8, 9]],
       ["leftShift", [-6, -3, 0, 3, 6, 9]],
-      ["topShift", [-6, -3, 0, 3, 6, 9]],
+      ["topShift", [-6, -3, 0, 1, 2, 3, 6, 9]],
       ["steelPitchBonus", [-1, 0, 1]],
       ["denseBPitchBonus", [0, 1]],
       ["channelBonus", [{}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { denseA: 1, denseB: 1 }, { denseA: 1, pack: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, denseB: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]],
       ["distAsc", [false, true]],
-      ["powderPerRow", [void 0, 10, 12]],
+      ["powderPerRow", [void 0, 3, 4, 6, 8, 10, 12]],
       ["bandShift", [{}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseB: 4 }, { denseA: 2 }, { plant: 2 }, { steel: 2, denseB: 2 }, { steel: 1, pack: -2 }, { steel: 1, pack: 2 }]],
       ["fold", [false, true]],
-      ["foldSplit", [0, 1]],
+      ["foldSplit", [0, 1, 2]],
+      ["foldGap", [0, 2, 4]],
+      ["supplySpread", [false, true]],
       ["coreShiftX", [-9, -6, -3, 0]],
       ["coreShiftY", [-2, 0, 2]]
     ];
@@ -8692,7 +8750,7 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
       if (tryVariant(variant, true)) return true;
       if (triedEntries.length === before) return false;
       const entry = triedEntries[triedEntries.length - 1];
-      if (entry.result.violations.length <= 2 && builds < maxBuilds) {
+      if (entry.result.violations.length <= 6 && builds < maxBuilds) {
         return tryVariant(variant, false, true);
       }
       return false;
@@ -8701,28 +8759,30 @@ function buildBusLayout(plan, patternId = "wuling-city-free") {
     const randomVariant = () => ({
       ...base,
       flex: pick([primaryFlex, primaryFlex, primaryFlex, primaryFlex, !primaryFlex]),
-      widthBonus: pick([-2, 0, 0, 3]),
+      widthBonus: pick([-2, -1, 0, 0, 1, 3]),
       gapBonus: pick([-1, 0, 0]),
       ppShift: pick([-2, -1, 0, 1, 2]),
       densePitchBonus: pick([0, 1]),
-      seed: Math.floor(rnd() * 8),
+      seed: Math.floor(rnd() * 32),
       assignQuad: pick([0, 0, 2]),
       splitShift: pick([-1, 0, 1]),
       topGap: pick([0, 1]),
       crossShare: pick([false, true]),
       spreadBonus: pick([0, 0, 2, 4]),
-      plantPitch: pick([7, 8, 9, 9]),
+      plantPitch: pick([6, 7, 8, 9, 9]),
       leftShift: pick([-3, 0, 0, 3, 6]),
-      topShift: pick([-3, 0, 0, 3, 6]),
+      topShift: pick([-3, 0, 0, 1, 2, 3, 6]),
       steelPitchBonus: pick([-1, 0, 0, 1]),
       denseBPitchBonus: pick([0, 0, 1]),
-      channelBonus: pick([{}, {}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }]),
+      channelBonus: pick([{}, {}, { denseA: 1 }, { pack: 1 }, { denseB: 1 }, { powderB: 1 }, { pack: 1, powderB: 1 }, { denseA: 1, pack: 1, powderB: 1 }]),
       distAsc: pick([false, true]),
-      powderPerRow: pick([void 0, void 0, void 0, 10, 12]),
+      powderPerRow: pick([void 0, void 0, 3, 4, 6, 10, 12]),
       bandShift: pick([{}, {}, {}, { steel: 1 }, { steel: 2 }, { steel: -2 }, { denseB: 2 }, { denseA: 2 }, { plant: 2 }]),
       // 小さいマップでは折り返し候補しか一辺に収まらない
       fold: side !== null && side <= 50 ? true : void 0,
-      foldSplit: pick([0, 1]),
+      foldSplit: pick([0, 1, 2]),
+      foldGap: pick([0, 0, 2, 4]),
+      supplySpread: pick([false, true]),
       coreShiftX: pick([-9, -6, -3, 0])
     });
     for (const splitShift of [-1, 0, 1]) {
